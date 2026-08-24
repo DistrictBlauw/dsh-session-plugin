@@ -2,8 +2,48 @@
 
 一个可安装的 DeepSeek Harness（DSH）插件，把「输入框历史回填」和「会话右键归档（删除）」作为发布包提供。
 
-- **输入框历史**：在输入框聚焦时按 `↑` 回填上一条你发过的消息，继续 `↑/↓` 切换；标题栏会多一个 `↑ 历史` 按钮。
-- **右键删除（归档）**：在工作区左侧会话列表里右键某个会话 →「删除该会话」，走 DSH 原生 `archiveSession`（归档隐藏，不破坏文件）。
+- **输入框历史**：在输入框聚焦时按 `↑` 回填上一条你发过的消息，继续 `↑/↓` 切换；会话标题栏会多一个 `↑ 历史` 按钮。
+- **右键删除（归档）**：在工作区左侧会话列表里右键某个会话 →「删除该会话」，走 DSH 原生 `archiveSession`（归档隐藏，不破坏磁盘文件）。
+
+## 快速上手
+
+1. 安装本包（见「安装」），重启 DSH 使其生效。
+2. 把光标点到输入框，按 `↑` 回填上一条你发过的话；再按 `↑`/`↓` 在历史里上下切换；按 `↓` 到最后会清空输入框。
+3. 想删掉一个会话，到左侧会话列表右键它 →「删除该会话」。这是**归档**（从列表隐藏），不是物理删除文件，可放心用。
+
+## 安装
+
+```bash
+dsh plugin add @heeweelee/dsh-session-plugin@0.1.0
+```
+
+或在 DSH Desktop 的 **设置 > 插件** 市场中安装。安装后重启 DSH 使新包生效。
+
+## 卸载
+
+```bash
+dsh plugin remove @heeweelee/dsh-session-plugin
+```
+
+或从 **设置 > 插件** 里禁用/移除；随后重启 DSH。卸载只移除本插件，不会影响你已归档（隐藏）的会话数据。
+
+## 配置
+
+本插件**没有可配置项**，安装即用。回填历史与右键删除都读 DSH 原生 `sessionQuery` / `workspaceRegistry`，不写任何配置文件。
+
+## 权限与数据
+
+- 本包没有运行期 npm 依赖，运行时代码是你的本地用户权限。
+- Host 三个路由是同源、无鉴权的进程内接口：
+  - `GET  /api/dsh-session-plugin/history?sessionId=` — 只读该会话 `user/message` 文本历史；
+  - `GET  /api/dsh-session-plugin/sessions` — 只读会话 `{id, title}` 列表；
+  - `POST /api/dsh-session-plugin/archive` — `{sessionId}` 归档会话。
+- `archive` 只归档（隐藏）会话，**不删除磁盘文件**；历史读取是只读操作。
+
+## 兼容性
+
+- 依赖 DSH `0.1.0-rc.7` 运行时（`@deepseek-ai/dsh-host-webserver`、`@deepseek-ai/dsh-session-query`、`@deepseek-ai/dsh-workspace` 都以 `0.1.0-rc.7` 精确固定）；旧的非 scoped `cordis` 会被商店受管安装器拒绝。
+- Node `^22.19.0 || >=24`（与 DSH Desktop 内置 Node 运行时一致）。
 
 ## 架构
 
@@ -17,28 +57,12 @@
 ### Host（`index.js`）
 
 - `inject: ['sessionQuery', 'workspaceRegistry', 'webServer']`
-- 注册三个路由：
-  - `GET /api/dsh-session-plugin/history?sessionId=` — 读取该会话的 `user/message` 文本历史；
-  - `GET /api/dsh-session-plugin/sessions` — 列出会话 `{id, title}`；
-  - `POST /api/dsh-session-plugin/archive` — `{sessionId}` 归档会话。
+- 注册三个路由（见「权限与数据」）。
 
 ### Client（`dist/client.js`）
 
 - `inject: ['slots', 'timer']`
 - 注册 `conversation.session.header.actions`（`↑ 历史` 按钮 + `↑/↓` 键盘监听）和 `shell.overlay`（toast + 右键菜单）。
-
-## 安装
-
-```bash
-dsh plugin add @heeweelee/dsh-session-plugin@0.1.0
-```
-
-或在 DSH Desktop 的 **设置 > 插件** 市场中安装。安装后重启 DSH 使新包生效。
-
-## 兼容性
-
-- 依赖 DSH `0.1.0-rc.7` 运行时（`@deepseek-ai/dsh-host-webserver`、`@deepseek-ai/dsh-session-query`、`@deepseek-ai/dsh-workspace` 都以 `0.1.0-rc.7` 精确固定）；旧的非 scoped `cordis` 会被商店受管安装器拒绝。
-- Node `^22.19.0 || >=24`（与 DSH Desktop 内置 Node 运行时一致）。
 
 ## 目录结构与发布
 
@@ -53,8 +77,19 @@ package.json         声明 dsh.bundle.patch / dsh.client / exports
 `window.__ModuleLoader__.load({ id, factory })` 线格式）。发布前建议用 DSH 插件
 构建链重新生成该文件，并核对 `id` 等于包名 `@heeweelee/dsh-session-plugin`。
 
+## 故障排查
+
+- **重启后按钮/回填不出现**：确认 `@heeweelee/dsh-session-plugin` 在 profile 的 `dsh.profile.bundles` 里，且已重启 DSH。
+- **按 `↑` 没反应**：先点一下输入框让光标聚焦；只有当输入框为空（或正处于回填状态）时才会接管 `↑/↓`。若输入框里已有内容，请先清空。
+- **回填的历史不完整**：历史来源是 `user/message` 事件文本；图片、引用等非文本内容不进入回填文本。含 `@文件` 的引用在发送时即拍平成 `@path` 字面文本，回填时会以 `@path` 文本形式还原。
+- **「删除该会话」点了没反应**：该操作是归档，需在工作区**左侧会话列表**的条目上右键触发；归档后需刷新列表才可见效果。
+
 ## 安全边界
 
 本包没有运行期 npm 依赖，Host 三个路由为同源、无鉴权的进程内接口；`archive`
 只归档（隐藏）会话，不删除磁盘文件。商店收录/安装不构成安全背书——安装后代码以
 本地用户权限运行。
+
+## 许可证
+
+MIT
