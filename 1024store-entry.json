@@ -1,23 +1,12 @@
 {
+  "$schema": "../schema/plugin.schema.json",
   "id": "Heeweelee/dsh-session-plugin",
-  "name": "Session Input History + Archive",
-  "owner": "Heeweelee",
-  "url": "https://github.com/Heeweelee/dsh-session-plugin",
+  "name": "dsh-session-plugin",
+  "repository": "https://github.com/Heeweelee/dsh-session-plugin",
   "category": "session",
   "description": {
-    "en": "Recall previously sent messages in the input box with Up/Down, and archive (delete) a workspace session via right-click.",
-    "zh": "输入框内按 ↑/↓ 回填历史消息；工作区右键归档（删除）会话。"
+    "en": "Recall previously sent messages in the input box with Up/Down, and archive (delete) a workspace session from the session-header action menu.",
+    "zh": "在输入框内按 ↑/↓ 回填历史消息，并通过会话头部操作菜单归档（删除）工作区会话。"
   },
-  "stars": 0,
-  "installCount": 0,
-  "installMethods": [
-    {
-      "kind": "npm",
-      "spec": "@heeweelee/dsh-session-plugin",
-      "verification": "verified",
-      "code": "repository_backlink",
-      "requiresBuildAllowance": false,
-      "revision": "0.1.0"
-    }
-  ]
+  "added": "2026-08-21"
 }
