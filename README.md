@@ -2,8 +2,8 @@
 
 一个可安装的 DeepSeek Harness（DSH）插件，把「输入框历史回填」和「会话右键归档（删除）」作为发布包提供。
 
-- **输入框历史**：在输入框聚焦时按 `↑` 回填上一条你发过的消息，继续 `↑/↓` 切换；会话标题栏会多一个 `↑ 历史` 按钮。
-- **右键删除（归档）**：在工作区左侧会话列表里右键某个会话 →「删除该会话」，走 DSH 原生 `archiveSession`（归档隐藏，不破坏磁盘文件）。
+- **输入框历史**：在输入框聚焦时按 `↑` 回填上一条你发过的消息，继续 `↑/↓` 切换（↓ 走到底会落到空输入框）；会话标题栏会多一个 `↑ 历史` 按钮。
+- **右键删除（归档）**：在工作区左侧会话列表里右键某个会话 →「删除该会话…」→ 二次确认后执行，走 DSH 原生 `archiveSession`（归档隐藏，不破坏磁盘文件）。
 
 ## 快速上手
 
@@ -14,7 +14,7 @@
 ## 安装
 
 ```bash
-dsh plugin add @heeweelee/dsh-session-plugin@0.1.0
+dsh plugin add @heeweelee/dsh-session-plugin@0.1.5
 ```
 
 或在 DSH Desktop 的 **设置 > 插件** 市场中安装。安装后重启 DSH 使新包生效。
@@ -29,7 +29,16 @@ dsh plugin remove @heeweelee/dsh-session-plugin
 
 ## 配置
 
-本插件**没有可配置项**，安装即用。回填历史与右键删除都读 DSH 原生 `sessionQuery` / `workspaceRegistry`，不写任何配置文件。
+可选：在 `DSH_HOME`（默认 `~/.dsh`）下放一个 `dsh-session-plugin.json`，把回填历史
+条数窗口调大/调小：
+
+```json
+{ "historyLimit": 200 }
+```
+
+- 未提供该文件时默认保留最近 **100** 条用户消息；改完需重启 DSH 生效。
+- 插件还会在同目录写一个缓存文件 `dsh-session-plugin-history-cache.json`，
+  用于重启后加速首次召回，可随时删除，会自动重建。
 
 ## 权限与数据
 
@@ -39,6 +48,9 @@ dsh plugin remove @heeweelee/dsh-session-plugin
   - `GET  /api/dsh-session-plugin/sessions` — 只读会话 `{id, title}` 列表；
   - `POST /api/dsh-session-plugin/archive` — `{sessionId}` 归档会话。
 - `archive` 只归档（隐藏）会话，**不删除磁盘文件**；历史读取是只读操作。
+- 防 CSRF：`archive` 要求请求同时携带自定义头 `x-dsh-csrf: 1` 且
+  `Origin` 为空或与本机同源——跨站页面发出的简单 POST 无法满足，会被 403 拒绝。
+- 「删除该会话」默认二次确认后才执行。
 
 ## 兼容性
 
@@ -82,7 +94,8 @@ package.json         声明 dsh.bundle.patch / dsh.client / exports
 - **重启后按钮/回填不出现**：确认 `@heeweelee/dsh-session-plugin` 在 profile 的 `dsh.profile.bundles` 里，且已重启 DSH。
 - **按 `↑` 没反应**：先点一下输入框让光标聚焦；只有当输入框为空（或正处于回填状态）时才会接管 `↑/↓`。若输入框里已有内容，请先清空。
 - **回填的历史不完整**：历史来源是 `user/message` 事件文本；图片、引用等非文本内容不进入回填文本。含 `@文件` 的引用在发送时即拍平成 `@path` 字面文本，回填时会以 `@path` 文本形式还原。
-- **「删除该会话」点了没反应**：该操作是归档，需在工作区**左侧会话列表**的条目上右键触发；归档后需刷新列表才可见效果。
+- **打完字没发送、手动清空后还出现在历史里**：0.1.3 及以前版本存在该问题；0.1.4 起改为「发送后与 Host 日志对账 + 10 秒兜底过期」，未真正发送的内容不会留存。
+- **「删除该会话」点了没反应**：需在工作区**左侧会话列表**的条目上右键触发；二次确认后才执行归档，归档后列表刷新即消失。
 
 ## 安全边界
 
