@@ -8,18 +8,5 @@
     "en": "Recall previously sent messages in the input box with Up/Down, and archive (delete) a workspace session from the session-header action menu.",
     "zh": "在输入框内按 ↑/↓ 回填历史消息，并通过会话头部操作菜单归档（删除）工作区会话。"
   },
-  "added": "2026-08-21",
-  "versions": [
-    {
-      "version": "0.1.5",
-      "date": "2026-08-27",
-      "changes": [
-        "fix: archive 路由增加 CSRF 双重防护（自定义头 + 同源校验）",
-        "fix: 右键删除改用 React fiber 权威定位 sessionId，重名会话不再依赖标题匹配，搜索结果行同样支持",
-        "fix: 删除动作二次确认；存在多个同名会话且无法定位时明确提示而非猜测",
-        "fix: 未发送即清空的草稿不再污染回填历史（发送后与 Host 日志对账 + 兜底过期）",
-        "fix: ↓ 导航走到底正确落到空输入框（受控 textarea 程序化清空增加 DOM 回写兜底），并修复由此引入的 ↑/↓ 无响应回归"
-      ]
-    }
-  ]
+  "added": "2026-08-21"
 }
