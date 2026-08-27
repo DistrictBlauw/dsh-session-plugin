@@ -26,14 +26,17 @@ window.__ModuleLoader__.load({
     }
 
     function api(path, init) {
+      if (!init) init = {}
+      init.headers = Object.assign({ 'x-dsh-csrf': '1' }, init.headers || {})
       return fetch(path, init).then(function (r) {
         if (!r.ok) throw new Error('HTTP ' + r.status)
         return r.json()
       })
     }
-    function historyOf(sessionId) {
-      return api('/api/dsh-session-plugin/history?sessionId=' + encodeURIComponent(sessionId))
-        .then(function (d) { return Array.isArray(d.history) ? d.history : [] })
+    function historyOf(sessionId, force) {
+      return api('/api/dsh-session-plugin/history?sessionId=' + encodeURIComponent(sessionId)
+        + (force ? '&refresh=1' : ''))
+        .then(function (d) { return { list: Array.isArray(d.history) ? d.history : [], limit: d.limit || 100 } })
     }
     function listSessionsApi() {
       return api('/api/dsh-session-plugin/sessions')
@@ -50,6 +53,9 @@ window.__ModuleLoader__.load({
     function apply(ctx) {
       var store = { toast: null, menu: null }
       var subs = []
+      // Number used to identify toasts: only the toast that created the timer
+      // may clear it, so consecutive toasts don't cut each other short.
+      var toastSeq = 0
       function notify() {
         var s = subs.slice()
         for (var i = 0; i < s.length; i++) { try { s[i]() } catch (e) {} }
@@ -66,8 +72,52 @@ window.__ModuleLoader__.load({
         }
       }
       function toast(msg) {
+        var id = ++toastSeq
         setStore({ toast: { msg: msg } })
-        ctx.timeout(function () { if (store.toast) setStore({ toast: null }) }, 3000)
+        ctx.timeout(function () {
+          if (store.toast && store.toast.id === id) setStore({ toast: null })
+        }, 3000)
+      }
+
+      // Resolve the real session id behind a contextmenu on a workspace tree
+      // row. Primary path: read the React internals of the treeitem element and
+      // pull the record object the DSH workspace UI rendered the row from.
+      // Verified against dsh-client-ui-workspace source: rows are rendered by
+      // `SessionNodeItem({ node, ... })` and use `node.id` as the authoritative
+      // sessionId (the row's own onClick/drag handlers capture node.id), so we
+      // look for props.node.id first, then common alternates. The element's
+      // `_owner` points straight at SessionNodeItem; an ancestor walk covers
+      // wrapped trees. Fallback: DOM title + /sessions lookup, kept ONLY when
+      // that lookup has exactly one match — ambiguous titles never archive a
+      // guess.
+      function resolveSessionId(el) {
+        try {
+          var fiberKey = null
+          var ks = Object.keys(el)
+          for (var i = 0; i < ks.length; i++) {
+            if (ks[i].indexOf('__reactFiber$') === 0) { fiberKey = ks[i]; break }
+          }
+          if (!fiberKey) return null
+          var f = el[fiberKey]
+          var hops = []
+          if (f && f._owner) hops.push(f._owner)
+          for (var g = f; g && hops.length <= 31; g = g.return) hops.push(g)
+          for (var j = 0; j < hops.length; j++) {
+            var fib = hops[j]
+            var p = fib ? fib.memoizedProps : null
+            if (!p || typeof p !== 'object') continue
+            var node = p.node
+            if (node && typeof node.id === 'string' && node.id) return node.id
+            var res = p.result
+            if (res && typeof res.id === 'string' && res.id) return res.id
+            var rec = p.session || p.record || p.item || p.data
+            if (rec) {
+              var hid = rec.header ? rec.header.id : undefined
+              if (typeof hid === 'string' && hid) return hid
+            }
+          }
+        } catch (e) { /* fall through to title matching */ }
+        return null
       }
 
       function HistoryHook(props) {
@@ -75,19 +125,82 @@ window.__ModuleLoader__.load({
         var recallRef = React.useRef(null)
         var actionsRef = React.useRef(null)
         actionsRef.current = props.inputActions
+        // recall window cap, reported by the host (configurable there)
+        var limitRef = React.useRef(100)
+
+        function capList(list) {
+          var limit = limitRef.current || 100
+          return list.length > limit ? list.slice(-limit) : list
+        }
+
+        var cancelledRef = React.useRef(false)
+
+        // Two-layer history model (ghost-message fix): `confirmedRef` only ever
+        // holds entries verified against the host session log; texts that were
+        // merely TYPED then lost from the input box go to `pendingRef` first
+        // ({text, t}) and are promoted only once a forced host refresh actually
+        // sees them in the log. Entries neither seen nor refreshed away within
+        // PENDING_TTL_MS are dropped — a hand-cleared draft therefore never
+        // pollutes recall permanently, even when its text matches some older
+        // confirmed message verbatim.
+        var confirmedRef = React.useRef([])
+        var pendingRef = React.useRef([])
+        var refreshingRef = React.useRef(false)
+        // Set when a programmatic clear is about to run as part of ↓ recall
+        // navigation; one-time latch so the draft watcher treats that emptying
+        // as an exit from recall, not as "user just sent this text".
+        var suppressSendWatchRef = React.useRef(false)
+        var PENDING_TTL_MS = 10000
+
+        function rebuildHistory() {
+          var texts = []
+          for (var i = 0; i < pendingRef.current.length; i++) texts.push(pendingRef.current[i].text)
+          historyRef.current = capList(confirmedRef.current.concat(texts))
+        }
+
+        // Fold a fresh host list into (confirmed, pending): a pending entry is
+        // dropped once the host log contains its text (promoted into the
+        // authoritative list) or once it ages past PENDING_TTL_MS. Membership
+        // (value-based, not position-based) keeps this correct when the recall
+        // window cap trims the head of both lists.
+        function reconcile(hostList) {
+          var p = pendingRef.current
+          var now = Date.now()
+          var remaining = []
+          for (var i = 0; i < p.length; i++) {
+            var seen = hostList.indexOf(p[i].text) !== -1
+            var expired = (now - p[i].t) >= PENDING_TTL_MS
+            if (!seen && !expired) remaining.push(p[i])
+          }
+          confirmedRef.current = hostList.slice()
+          pendingRef.current = remaining
+          return remaining.length
+        }
 
         React.useEffect(function () {
-          var cancelled = false
+          cancelledRef.current = false
           recallRef.current = null
+          confirmedRef.current = []
+          pendingRef.current = []
           historyRef.current = []
           var sid = props.sessionId
-          if (!sid) return function () { cancelled = true }
-          historyOf(sid).then(function (list) {
-            if (!cancelled) historyRef.current = list
-          }).catch(function () {
-            if (!cancelled) historyRef.current = []
-          })
-          return function () { cancelled = true }
+          if (!sid) { cancelledRef.current = true; return function () { cancelledRef.current = true } }
+          // One bounded retry so a transient network blip at mount doesn't leave
+          // the session with an empty recall list until the next send.
+          function load(attempt) {
+            historyOf(sid).then(function (d) {
+              if (cancelledRef.current) return
+              limitRef.current = d.limit || 100
+              confirmedRef.current = capList(d.list)
+              rebuildHistory()
+            }).catch(function () {
+              if (!cancelledRef.current && attempt < 2) {
+                window.setTimeout(function () { load(attempt + 1) }, 1000 * (attempt + 1))
+              }
+            })
+          }
+          load(0)
+          return function () { cancelledRef.current = true }
         }, [props.sessionId])
 
         var draft = props.useInput
@@ -98,6 +211,49 @@ window.__ModuleLoader__.load({
         React.useEffect(function () {
           if (draft === '') recallRef.current = null
         }, [draft])
+
+        // Watch for draft emptying (message just sent, or input hand-cleared).
+        // The typed text goes to `pendingRef` first; a debounced forced refresh
+        // reconciles against the host log: only texts the log actually contains
+        // become confirmed history. A slow host query can never make the newest
+        // message vanish from recall (pending keeps it visible), and a
+        // hand-cleared draft dies on the first reconciliation instead of living
+        // forever in the local list.
+        // A ↓-recall exit (terminal clear) is NOT a send: it sets the one-time
+        // suppress latch before emptying, so the withdrawn text never re-enters
+        // the history as a ghost duplicate.
+        var prevDraftRef = React.useRef('')
+        React.useEffect(function () {
+          var prev = prevDraftRef.current
+          prevDraftRef.current = draft
+          if (prev === '' || draft !== '' || cancelledRef.current) return
+          if (suppressSendWatchRef.current) {
+            // Recall-navigation clear: just drop out of recall state quietly.
+            suppressSendWatchRef.current = false
+            recallRef.current = null
+            return
+          }
+          // draft just went non-empty → '' : send or manual clear.
+          pendingRef.current = pendingRef.current.concat([{ text: prev, t: Date.now() }])
+          rebuildHistory()
+          recallRef.current = null
+          var sid = props.sessionId
+          if (!sid) return
+          var timer = window.setTimeout(function () {
+            if (cancelledRef.current || refreshingRef.current) return
+            refreshingRef.current = true
+            // force=true re-folds the host log so the disk cache catches up
+            historyOf(sid, true).then(function (d) {
+              refreshingRef.current = false
+              if (cancelledRef.current) return
+              limitRef.current = d.limit || 100
+              reconcile(capList(d.list))
+              rebuildHistory()
+              recallRef.current = null
+            }).catch(function () { refreshingRef.current = false })
+          }, 250)
+          return function () { window.clearTimeout(timer) }
+        }, [draft, props.sessionId])
 
         var doRecallRef = React.useRef(null)
         doRecallRef.current = function (dir) {
@@ -117,7 +273,70 @@ window.__ModuleLoader__.load({
             if (cur >= hist.length) cur = null
           }
           recallRef.current = cur
-          actions.setDraft(cur === null ? '' : hist[cur])
+          if (cur === null) {
+            // Recall-terminal clear. Suppression flag BEFORE clearing: this is a
+            // ↓-navigation exit, not a send — the draft watcher must not push the
+            // withdrawn text into pending history (it would reappear as a ghost).
+            suppressSendWatchRef.current = true
+            programmaticClear()
+          } else {
+            programmaticSet(hist[cur])
+          }
+          return true
+        }
+
+        // Programmatic draft writes. The plain setDraft("") path occasionally does
+        // not reach the DOM on a controlled textarea when invoked from a capture-
+        // phase keydown outside React's synthetic system, so after any write we
+        // verify the DOM value and, if needed, force-sync through the same channel
+        // the browser uses for real user edits: the native value setter plus an
+        // `input` event. That channel is the one proven to always work (manual
+        // deletion), so the clear never silently fails.
+        // NOTE: both helpers resolve inputActions via actionsRef themselves; they
+        // must never reference a caller-local `actions` binding (that was the
+        // 0.1.4 ReferenceError regression that killed every ↑/↓ press).
+        function findComposerTextarea() {
+          try {
+            var a = document.activeElement
+            if (a && a.tagName === 'TEXTAREA' && a.hasAttribute('data-phase')) return a
+          } catch (e) {}
+          try {
+            return document.querySelector('textarea[data-phase]')
+          } catch (e) {
+            return null
+          }
+        }
+        function domForceWrite(el, text) {
+          try {
+            var proto = el.constructor && el.constructor.prototype
+            var desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null
+            var setter = desc && desc.set
+            if (setter) setter.call(el, text)
+            else el.value = text
+            el.dispatchEvent(new Event('input', { bubbles: true }))
+          } catch (e) { /* best effort; setDraft already attempted */ }
+        }
+        function programmaticSet(text) {
+          var a = actionsRef.current
+          if (!a || !a.setDraft) return false
+          a.setDraft(text)
+          Promise.resolve().then(function () {
+            var t = findComposerTextarea()
+            if (t) {
+              if (t.value !== text) domForceWrite(t, text)
+              try { t.setSelectionRange(text.length, text.length) } catch (e) {}
+            }
+          })
+          return true
+        }
+        function programmaticClear() {
+          var a = actionsRef.current
+          if (!a || !a.setDraft) return false
+          a.setDraft('')
+          Promise.resolve().then(function () {
+            var t = findComposerTextarea()
+            if (t && t.value !== '') domForceWrite(t, '')
+          })
           return true
         }
 
@@ -162,55 +381,105 @@ window.__ModuleLoader__.load({
           } }, t.msg))
         }
         if (m) {
+          // Two-step archive: the first click only flips the menu item into a
+          // "confirm?" row; the destructive call happens on the second click.
+          var confirmItem = function () { setStore({ menu: Object.assign({}, m, { confirm: true }) }) }
+          var doArchive = function () {
+            var sid = m.sid
+            setStore({ menu: null })
+            if (!sid) return
+            toast('正在删除该会话…')
+            archiveApi(sid).then(function () {
+              toast('已删除，正在刷新…')
+              ctx.timeout(function () { window.location.reload() }, 500)
+            }).catch(function (e) { toast('删除失败：' + String((e && e.message) || e)) })
+          }
           children.push(React.createElement('div', {
             key: 'backdrop',
             onClick: function () { setStore({ menu: null }) },
+            onContextMenu: function (ev) { ev.preventDefault(); setStore({ menu: null }) },
             style: { position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, zIndex: 10000, background: 'transparent' },
           }))
+          var items = []
+          items.push(React.createElement('div', {
+            key: 'label',
+            style: { padding: '6px 16px', fontSize: '11px', color: '#9a9ab0', maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+          }, m.label || '会话'))
+          if (m.ambiguous && !m.sid) {
+            items.push(React.createElement('div', {
+              key: 'ambig',
+              style: { padding: '4px 16px 8px', fontSize: '11px', color: '#f5a97f', maxWidth: '260px' },
+            }, '存在多个同名会话，无法确定目标；请重命名后再试。'))
+          }
+          if (m.confirm) {
+            items.push(React.createElement('div', {
+              key: 'yes',
+              style: { padding: '8px 16px', cursor: 'pointer', color: '#ff7b72', fontSize: '13px', fontWeight: 'bold', whiteSpace: 'nowrap' },
+              onMouseEnter: function (e) { e.currentTarget.style.background = '#313244' },
+              onMouseLeave: function (e) { e.currentTarget.style.background = 'transparent' },
+              onClick: doArchive,
+            }, '确认删除该会话'))
+            items.push(React.createElement('div', {
+              key: 'no',
+              style: { padding: '8px 16px', cursor: 'pointer', fontSize: '13px', whiteSpace: 'nowrap' },
+              onMouseEnter: function (e) { e.currentTarget.style.background = '#313244' },
+              onMouseLeave: function (e) { e.currentTarget.style.background = 'transparent' },
+              onClick: function () { setStore({ menu: null }) },
+            }, '取消'))
+          } else if (!m.ambiguous || m.sid) {
+            items.push(React.createElement('div', {
+              key: 'del',
+              style: { padding: '8px 16px', cursor: 'pointer', color: '#ff7b72', fontSize: '13px', whiteSpace: 'nowrap' },
+              onMouseEnter: function (e) { e.currentTarget.style.background = '#313244' },
+              onMouseLeave: function (e) { e.currentTarget.style.background = 'transparent' },
+              onClick: confirmItem,
+            }, '删除该会话…'))
+          }
           children.push(React.createElement('div', { key: 'menu', style: {
             position: 'fixed', left: m.x + 'px', top: m.y + 'px', background: '#1e1e2e',
             border: '1px solid #45475a', borderRadius: '8px', padding: '4px 0', minWidth: '150px',
             boxShadow: '0 6px 16px rgba(0,0,0,.4)', zIndex: 10001,
-          } },
-            React.createElement('div', {
-              style: { padding: '6px 16px', fontSize: '11px', color: '#9a9ab0', maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-            }, m.label || '会话'),
-            React.createElement('div', {
-              style: { padding: '8px 16px', cursor: 'pointer', color: '#ff7b72', fontSize: '13px', whiteSpace: 'nowrap' },
-              onMouseEnter: function (e) { e.currentTarget.style.background = '#313244' },
-              onMouseLeave: function (e) { e.currentTarget.style.background = 'transparent' },
-              onClick: function () {
-                var sid = m.sid
-                setStore({ menu: null })
-                if (!sid) { toast('无法定位该会话'); return }
-                toast('正在删除该会话…')
-                archiveApi(sid).then(function () {
-                  toast('已删除，正在刷新…')
-                  ctx.timeout(function () { window.location.reload() }, 500)
-                }).catch(function (e) { toast('删除失败：' + String((e && e.message) || e)) })
-              },
-            }, '删除该会话')
-          ))
+          } }, items))
         }
         return React.createElement('div', null, children)
       }
 
       ctx.effect(function () {
         function onCtx(e) {
-          var el = e.target && e.target.closest ? e.target.closest('[role="treeitem"]') : null
+          // Only react to selectable session rows inside the workspace list.
+          // dsh-client-ui-workspace marks session rows (and session search
+          // results) with role="treeitem" + aria-selected, while workspace/
+          // project group rows use role="treeitem" + aria-expanded — the
+          // [aria-selected] qualifier excludes those other trees.
+          var el = e.target && e.target.closest ? e.target.closest('[role="treeitem"][aria-selected]') : null
           if (!el) return
+          var list = el.closest('[data-dsh-role="session-list"], [class*="session"], nav, aside')
+          if (!list) return
           var titleEl = el.querySelector('span[class*="title"]')
           var title = (titleEl ? titleEl.textContent : el.textContent) || ''
           title = title.replace(/\s+/g, ' ').trim()
           if (!title) return
           e.preventDefault()
           e.stopPropagation()
-          listSessionsApi().then(function (list) {
-            var match = null
-            for (var i = 0; i < list.length; i++) {
-              if (list[i].title === title) { match = list[i]; break }
+          var fiberId = resolveSessionId(el)
+          if (fiberId) {
+            // Authoritative path: no title lookup at all.
+            setStore({ menu: { x: e.clientX, y: e.clientY, sid: fiberId, label: title } })
+            return
+          }
+          listSessionsApi().then(function (all) {
+            var matches = []
+            for (var i = 0; i < all.length; i++) {
+              if (all[i].title === title) matches.push(all[i])
             }
-            setStore({ menu: { x: e.clientX, y: e.clientY, sid: match ? match.id : null, label: title } })
+            setStore({
+              menu: {
+                x: e.clientX, y: e.clientY,
+                sid: matches.length === 1 ? matches[0].id : null,
+                ambiguous: matches.length > 1,
+                label: title,
+              },
+            })
           }).catch(function () {
             setStore({ menu: { x: e.clientX, y: e.clientY, sid: null, label: title } })
           })
