@@ -1,6 +1,6 @@
 {
   "name": "@heeweelee/dsh-session-plugin",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "DeepSeek Harness plugin: recall previously sent messages in the input box with ↑/↓, and archive (delete) a workspace session with a right-click.",
   "type": "module",
   "main": "index.js",

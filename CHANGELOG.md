@@ -4,6 +4,18 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本遵循语义化版本。
 
+## [0.1.6] - 2026-09-01
+
+### 修复
+
+- **↑/↓ 在 DSH 2.0.4 之后恢复可用**：DSH 2.0.4 把 composer 从受控 `<textarea data-phase>` 换成了 shell 所有的 Lexical 编辑器（`<div contenteditable role="textbox" data-composer-input data-phase>`），而按键守卫硬编码要求 `activeElement.tagName === 'TEXTAREA'`，于是每次 ↑/↓ 都在守卫处 return——不回填、不弹提示，表现为完全无响应。现在所有 composer 表面判定统一走 `isComposerSurface` / `findComposerSurface`，同时接受 textarea 与 Lexical contenteditable 两种形态，跨这次升级都可用。
+- **不再对 contenteditable 强写 DOM**：`programmaticSet` / `programmaticClear` 的值核查与「原生 value setter + 冒泡 `input` 事件」兜底只在真正的 `<textarea>` 上执行。Lexical 形态下 `inputActions.setDraft()` 本身就是权威写入（它重写编辑器并已 `selectEnd()` 落好光标），强写 `.value` 只会和编辑器抢 DOM。
+- **不劫持输入法候选**：合成进行中（`isComposing` 或 `keyCode === 229`）的 ↑/↓ 一律放行给 IME 候选栏，避免在 contenteditable 上草稿仍读作空时把候选选择误当成回填。
+
+### 变更
+
+- **点「↑ 历史」按钮回填后焦点跟随**：此前按钮触发时焦点仍停在按钮上，下一次 ↑/↓ 就不再生效；现在回填后把焦点移到 composer（键盘触发路径本就聚焦，等于无操作）。
+
 ## [0.1.5] - 2026-08-27
 
 ### 修复
@@ -61,6 +73,7 @@
 - Host 三路由：`GET /history`（只读会话 user/message 文本）、`GET /sessions`（会话 id+标题列表）、`POST /archive`（归档会话）；内存 TTL + 磁盘两级缓存让重启后的首次召回免于全量重放会话日志。
 - 可选配置 `~/.dsh/dsh-session-plugin.json` 的 `historyLimit`（默认 100，上限 10000）。
 
+[0.1.6]: ../../releases/tag/v0.1.6
 [0.1.5]: ../../releases/tag/v0.1.5
 [0.1.3]: ../../releases/tag/v0.1.3
 [0.1.2]: ../../releases/tag/v0.1.2

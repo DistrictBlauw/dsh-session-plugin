@@ -14,7 +14,7 @@
 ## 安装
 
 ```bash
-dsh plugin add @heeweelee/dsh-session-plugin@0.1.5
+dsh plugin add @heeweelee/dsh-session-plugin@0.1.6
 ```
 
 或在 DSH Desktop 的 **设置 > 插件** 市场中安装。安装后重启 DSH 使新包生效。
@@ -54,7 +54,8 @@ dsh plugin remove @heeweelee/dsh-session-plugin
 
 ## 兼容性
 
-- 依赖 DSH `0.1.0-rc.7` 运行时（`@deepseek-ai/dsh-host-webserver`、`@deepseek-ai/dsh-session-query`、`@deepseek-ai/dsh-workspace` 都以 `0.1.0-rc.7` 精确固定）；旧的非 scoped `cordis` 会被商店受管安装器拒绝。
+- 依赖 DSH `0.1.0-rc.7` 运行时（`@deepseek-ai/dsh-host-webserver`、`@deepseek-ai/dsh-session-query`、`@deepseek-ai/dsh-workspace` 都以 `0.1.0-rc.7` 精确固定）；旧的非 scoped `cordis` 会被商店受管安装器拒绝。该固定值是**最低验证版本**，不是上限：`0.1.2-alpha.1`（DSH Desktop 2.0.4）上本包依赖的 Host 契约 `sessionQuery.readSession/listSessions`、`workspaceRegistry.archiveSession`、`webServer.register({kind:'exact'})` 与 slot `conversation.session.header.actions` / `shell.overlay` 及标准 props `useInput` / `inputActions` / `sessionId` 均保持不变。
+- **输入框形态跨版本兼容**：DSH 2.0.4 起 composer 是 shell 所有的 Lexical 编辑器（`div[contenteditable][role=textbox][data-composer-input][data-phase]`），此前是受控 `<textarea data-phase>`。本包 0.1.6 起两种形态都识别（见 `isComposerSurface`），所以 ↑/↓ 在新旧 DSH 上都工作。若你维护的是 0.1.5 及更早版本，升级到 2.0.4 后 ↑/↓ 会静默失效。
 - Node `^22.19.0 || >=24`（与 DSH Desktop 内置 Node 运行时一致）。
 
 ## 架构
@@ -75,6 +76,7 @@ dsh plugin remove @heeweelee/dsh-session-plugin
 
 - `inject: ['slots', 'timer']`
 - 注册 `conversation.session.header.actions`（`↑ 历史` 按钮 + `↑/↓` 键盘监听）和 `shell.overlay`（toast + 右键菜单）。
+- 输入框表面统一由 `isComposerSurface` / `findComposerSurface` 判定（`data-phase` + `<textarea>` 或 `div[data-composer-input]`），`domForceWrite` 只服务于 textarea 形态；Lexical 形态下写入只走 `inputActions.setDraft()`。
 
 ## 目录结构与发布
 
@@ -92,7 +94,8 @@ package.json         声明 dsh.bundle.patch / dsh.client / exports
 ## 故障排查
 
 - **重启后按钮/回填不出现**：确认 `@heeweelee/dsh-session-plugin` 在 profile 的 `dsh.profile.bundles` 里，且已重启 DSH。
-- **按 `↑` 没反应**：先点一下输入框让光标聚焦；只有当输入框为空（或正处于回填状态）时才会接管 `↑/↓`。若输入框里已有内容，请先清空。
+- **按 `↑`/`↓` 没反应**：先点一下输入框让光标聚焦；只有当输入框为空（或正处于回填状态）时才会接管 `↑/↓`，输入法候选中的方向键一律放行。若输入框里已有内容，请先清空。用 0.1.5 及更早版本 + DSH 2.0.4+ 时按键必然无响应（只认 `<textarea>`），请升级到 0.1.6。
+- **区分「插件没挂载」和「按键守卫不匹配」**：点会话标题栏的「↑ 历史」按钮——它不走按键守卫。能回填或弹出提示说明插件已挂载、Host 路由正常，问题只在按键那侧；按钮本身不出现，则去 **设置 > 插件 > 插件清单** 看该条目的状态圆点是否处于已挂载 phase。
 - **回填的历史不完整**：历史来源是 `user/message` 事件文本；图片、引用等非文本内容不进入回填文本。含 `@文件` 的引用在发送时即拍平成 `@path` 字面文本，回填时会以 `@path` 文本形式还原。
 - **打完字没发送、手动清空后还出现在历史里**：0.1.3 及以前版本存在该问题；0.1.4 起改为「发送后与 Host 日志对账 + 10 秒兜底过期」，未真正发送的内容不会留存。
 - **「删除该会话」点了没反应**：需在工作区**左侧会话列表**的条目上右键触发；二次确认后才执行归档，归档后列表刷新即消失。

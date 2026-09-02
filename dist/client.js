@@ -9,6 +9,13 @@
 // Ported 1:1 from `sess-7/pkg-9` with two changes:
 //   1. `host.call(...)`          -> `fetch('/api/dsh-session-plugin/...')`
 //   2. `ctx.get('slots')`        -> `ctx.slots` (inject: ['slots', 'timer'])
+//
+// Composer surface (0.1.6): DSH <= 0.1.0-rc.7 rendered the composer as a
+// controlled `<textarea data-phase>`; DSH 2.0.4 replaced it with a shell-owned
+// Lexical editor — `<div contenteditable role="textbox" data-composer-input
+// data-phase>`. Every place that used to hard-code TEXTAREA now goes through
+// `isComposerSurface` / `findComposerSurface`, which accept both shapes, so
+// ↑/↓ keeps working before and after that migration.
 window.__ModuleLoader__.load({
   id: '@heeweelee/dsh-session-plugin',
   factory: function (require) {
@@ -285,23 +292,44 @@ window.__ModuleLoader__.load({
           return true
         }
 
-        // Programmatic draft writes. The plain setDraft("") path occasionally does
-        // not reach the DOM on a controlled textarea when invoked from a capture-
-        // phase keydown outside React's synthetic system, so after any write we
+        // Programmatic draft writes.
+        //
+        // Legacy shape (DSH <= 0.1.0-rc.7): a controlled <textarea data-phase>,
+        // where a plain setDraft("") invoked from a capture-phase keydown outside
+        // React's synthetic system occasionally did not reach the DOM. There we
         // verify the DOM value and, if needed, force-sync through the same channel
         // the browser uses for real user edits: the native value setter plus an
-        // `input` event. That channel is the one proven to always work (manual
-        // deletion), so the clear never silently fails.
-        // NOTE: both helpers resolve inputActions via actionsRef themselves; they
-        // must never reference a caller-local `actions` binding (that was the
-        // 0.1.4 ReferenceError regression that killed every ↑/↓ press).
-        function findComposerTextarea() {
+        // `input` event — the one path proven to always work (manual deletion).
+        //
+        // Current shape (DSH 2.0.4+): the composer is a shell-owned Lexical editor,
+        // <div contenteditable role="textbox" data-composer-input data-phase>. It
+        // has no `value`, and Lexical owns that DOM, so writing el.value or
+        // dispatching a synthetic `input` on it would fight the editor. There
+        // inputActions.setDraft() is authoritative on its own: it rewrites the
+        // Lexical tree and already parks the caret at the end.
+        //
+        // NOTE: every helper here resolves inputActions via actionsRef itself; none
+        // may reference a caller-local `actions` binding (that was the 0.1.4
+        // ReferenceError regression that killed every ↑/↓ press).
+        function isComposerSurface(el) {
+          if (!el || !el.hasAttribute || !el.hasAttribute('data-phase')) return false
+          if (el.tagName === 'TEXTAREA') return true
+          // Lexical contenteditable host (2.0.4+). data-composer-input is the
+          // primary marker; role="textbox" covers a renamed attribute.
+          return el.tagName === 'DIV'
+            && (el.hasAttribute('data-composer-input') || el.getAttribute('role') === 'textbox')
+        }
+        function isNativeTextarea(el) {
+          return !!el && el.tagName === 'TEXTAREA'
+        }
+        function findComposerSurface() {
           try {
             var a = document.activeElement
-            if (a && a.tagName === 'TEXTAREA' && a.hasAttribute('data-phase')) return a
+            if (isComposerSurface(a)) return a
           } catch (e) {}
           try {
-            return document.querySelector('textarea[data-phase]')
+            return document.querySelector(
+              'textarea[data-phase], div[data-composer-input][data-phase]')
           } catch (e) {
             return null
           }
@@ -321,11 +349,19 @@ window.__ModuleLoader__.load({
           if (!a || !a.setDraft) return false
           a.setDraft(text)
           Promise.resolve().then(function () {
-            var t = findComposerTextarea()
-            if (t) {
+            var t = findComposerSurface()
+            if (!t) return
+            // DOM verification only exists for the textarea shape; on the Lexical
+            // surface setDraft already is the write, and re-reading .value would
+            // read undefined and a forced write would desync the editor.
+            if (isNativeTextarea(t)) {
               if (t.value !== text) domForceWrite(t, text)
               try { t.setSelectionRange(text.length, text.length) } catch (e) {}
             }
+            // A recall started from the header button leaves focus on that button;
+            // move it to the composer so the next ↑/↓ is handled there. When the
+            // recall came from a keypress this is already focused, so it no-ops.
+            try { if (t !== document.activeElement) t.focus() } catch (e) {}
           })
           return true
         }
@@ -334,8 +370,9 @@ window.__ModuleLoader__.load({
           if (!a || !a.setDraft) return false
           a.setDraft('')
           Promise.resolve().then(function () {
-            var t = findComposerTextarea()
-            if (t && t.value !== '') domForceWrite(t, '')
+            var t = findComposerSurface()
+            if (!t) return
+            if (isNativeTextarea(t) && t.value !== '') domForceWrite(t, '')
           })
           return true
         }
@@ -343,9 +380,16 @@ window.__ModuleLoader__.load({
         React.useEffect(function () {
           function onKey(e) {
             if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
-            var active = document.activeElement
-            if (!active) return
-            if (active.tagName !== 'TEXTAREA' || !active.hasAttribute('data-phase')) return
+            // Accept both composer shapes (legacy <textarea> and the 2.0.4+
+            // Lexical contenteditable div); see isComposerSurface above. Hard-
+            // coding TEXTAREA here is what made every ↑/↓ press a silent no-op
+            // once DSH 2.0.4 replaced the textarea composer.
+            if (!isComposerSurface(document.activeElement)) return
+            // Never steal arrows from an in-flight IME composition (the candidate
+            // list uses them, and the draft may still read as empty mid-composition
+            // on a contenteditable). keyCode 229 covers engines that do not set
+            // isComposing on keydown.
+            if (e.isComposing || e.keyCode === 229) return
             if (draftRef.current !== '' && recallRef.current === null) return
             if (!doRecallRef.current(e.key === 'ArrowUp' ? 'up' : 'down')) return
             e.preventDefault()
