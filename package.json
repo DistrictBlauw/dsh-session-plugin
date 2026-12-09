@@ -3,6 +3,9 @@
   "version": "0.1.11",
   "description": "DeepSeek Harness plugin: recall previously sent messages in the input box with ↑/↓, and permanently delete a workspace session's local records with a right-click.",
   "type": "module",
+  "scripts": {
+    "test": "node --test --experimental-test-isolation=none"
+  },
   "main": "index.js",
   "exports": {
     ".": "./index.js",

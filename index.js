@@ -17,9 +17,9 @@
 //   2. archiveSession (official hide feed — the client filters archived ids
 //      everywhere, so the row disappears immediately without a reload).
 // DSH itself exposes only `workspaceRegistry.archiveSession` (hide); there is
-// no official delete-session API, so the file part still resolves the
-// backend-owned artifact via `sessionPersistence.locate(header)` and removes
-// `<sessionDir>/session.jsonl[.zstd]` (+ empty parent dir). Busy sessions (a
+// no official delete-session API, so the plugin resolves the backend-owned
+// artifact and removes all canonical JSONL generations in its session directory
+// (plus the directory if empty). Busy sessions (a
 // turn running or background jobs active) are refused with 409 — idle and
 // cold sessions are deletable (0.1.11+: merely viewing a session mounts its
 // agent, so "mounted ⇒ busy" blocked even the idle current session).
@@ -37,7 +37,7 @@
 //     so the folded history and cache stay bounded.
 
 import { readFileSync, writeFileSync, mkdirSync, renameSync, chmodSync, readdirSync, unlinkSync } from 'node:fs'
-import { rm, stat, readdir, rmdir, lstat } from 'node:fs/promises'
+import { rm, readdir, rmdir, lstat, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, dirname, basename, isAbsolute, normalize, sep } from 'node:path'
 
@@ -400,6 +400,32 @@ async function readJsonBody(req, maxBytes = 16 * 1024) {
 // Permanent local deletion (0.1.8+)
 // ---------------------------------------------------------------------------
 
+// Canonical immutable generations: v0 keeps its unversioned name, while
+// later versions use positive integers without leading zeroes.
+const SESSION_ARTIFACT_RE = /^session(?:\.v[1-9]\d*)?\.jsonl(?:\.zstd)?$/
+
+class UnsafeSessionArtifactError extends Error {
+  constructor(cause, message) {
+    super(message)
+    this.name = 'UnsafeSessionArtifactError'
+    this.reason = 'unsafe_artifact'
+    this.cause = cause
+  }
+}
+
+function samePath(a, b) {
+  return process.platform === 'win32'
+    ? normalize(a).toLowerCase() === normalize(b).toLowerCase()
+    : normalize(a) === normalize(b)
+}
+
+async function lstatIfPresent(path) {
+  try { return await lstat(path) } catch (e) {
+    if (e && e.code === 'ENOENT') return null
+    throw e
+  }
+}
+
 class SessionLiveError extends Error {
   constructor(sessionId, reason) {
     super(`cannot delete busy session '${sessionId}': wait until its running turn/background jobs finish`)
@@ -560,17 +586,12 @@ function agentBusyReason(ctx, sessionId) {
  * be told apart. "Absent" means a null/undefined service value (0.1.10+);
  * an unreadable agent shape fails closed (busy).
  *
- * Then: resolve the header (persistence list, then sessionQuery fallback) →
- * `sessionPersistence.locate(header).path` → strict artifact-shape validation
- * (0.1.10+: absolute path, exact `session.jsonl[.zstd]` basename, parent dir
- * named for this sessionId, home/config roots excluded, no symlinks on the
- * artifact or its dir) → `rm` the session dir → detach from every workspace
- * + archive (official hide feed) so the row vanishes instead of lingering as
- * a clickable ghost. `registry.list()` may be sync or async (0.1.10+: awaited
- * either way — an async registry previously skipped every detach silently).
+ * Resolve the backend-owned artifact from the persistence snapshot or the
+ * legacy locator. Validate the session directory and all canonical log files,
+ * remove those files, then detach from every workspace and archive the ID to
+ * update the visible list. Prune the session directory only if it is empty.
  *
- * Only the session's own log directory is removed (`session.jsonl[.zstd]` +
- * its now-empty parent). Attachments are intentionally left alone. The
+ * Attachments are intentionally left alone. The
  * `archivedSessionIds` tombstone for the deleted id is kept on purpose: it is
  * the official hide mechanism (no unarchive API exists), it is invisible in
  * the UI, and after a restart the session is gone from persistence anyway —
@@ -633,19 +654,32 @@ async function deleteSessionLocally(ctx, sessionId) {
     // ctx.get failing → no agents service to re-check; continue.
   }
 
-  // 3. Resolve the immutable header (needed for backend-owned locate()).
+  // 3. Prefer the selected persisted snapshot's public location. Newer DSH
+  // releases retain historical generations and locate(header) (legacy API)
+  // may derive the current filename rather than the file actually on disk.
   const persistence = ctx.get('sessionPersistence')
   let header = null
-  if (persistence && typeof persistence.list === 'function') {
+  let location = null
+  if (persistence && typeof persistence.stat === 'function') {
+    const snapshot = await persistence.stat(sessionId)
+    if (snapshot && snapshot.header && snapshot.header.id === sessionId) {
+      header = snapshot.header
+      location = snapshot.location || null
+    }
+  }
+  if (!header && persistence && typeof persistence.list === 'function') {
     try {
-      const headers = await persistence.list()
-      if (Array.isArray(headers)) {
-        for (const h of headers) {
-          if (h && h.id === sessionId) { header = h; break }
+      const entries = await persistence.list()
+      for (const entry of entries || []) {
+        const h = entry && (entry.header || entry)
+        if (h && h.id === sessionId) {
+          header = h
+          location = entry.location || null
+          break
         }
       }
     } catch {
-      // fall through to the sessionQuery fallback below
+      // Older hosts may only provide query headers; keep that fallback.
     }
   }
   if (!header) {
@@ -656,115 +690,95 @@ async function deleteSessionLocally(ctx, sessionId) {
         if (h && h.id === sessionId) { header = h; break }
       }
     } catch {
-      // list failure → 404 vs 500 decided below (header still null → 404
-      // would mask a storage fault; rethrow as generic to surface 500).
       throw new Error(`cannot resolve session '${sessionId}': session listing unavailable`)
     }
   }
   if (!header) {
-    // Header already gone (file removed earlier, or never persisted) but the
-    // workspace record may still account the id → detach it so no ghost row
-    // lingers, then report 404.
     try { await cleanupWorkspaceAfterDelete(ctx, sessionId) } catch {}
     throw new SessionNotFoundError(sessionId)
   }
 
-  // 3. Backend-owned artifact path. No persistence service, or a backend
-  // without per-session artifacts (e.g. a future sqlite backend), cannot be
-  // deleted at file level — report 501 rather than guessing paths.
-  if (!persistence || typeof persistence.locate !== 'function') {
+  if (location && location.kind !== 'jsonl') {
     throw new Error('session persistence backend is unavailable: cannot locate session file')
   }
-  let artifactPath = null
-  try {
-    const loc = persistence.locate(header)
-    if (loc && typeof loc.path === 'string') artifactPath = loc.path
-  } catch {
-    artifactPath = null
+  if (!location) {
+    if (!persistence || typeof persistence.locate !== 'function') {
+      throw new Error('session persistence backend is unavailable: cannot locate session file')
+    }
+    try { location = persistence.locate(header) } catch { location = null }
   }
-  if (!artifactPath) throw new Error(`cannot locate session file for '${sessionId}'`)
+  const artifactPath = location && location.path
+  if (typeof artifactPath !== 'string' || !artifactPath) {
+    throw new Error(`cannot locate session file for '${sessionId}'`)
+  }
 
-  // 4. Strict shape validation BEFORE any rm: absolute path whose basename is
-  // exactly the backend's session artifact, nested one level under a directory
-  // named for this sessionId, and neither the artifact nor its dir a symlink.
-  // This is the last line of defense against a compromised/buggy locate()
-  // pointing at home, root, DSH_HOME, /tmp, or a planted symlink.
+  // 4. Validate the backend-owned path and every candidate BEFORE any removal.
+  // Never broaden deletion to an entire directory: unrelated artifacts survive.
   const normalizedArtifact = normalize(artifactPath)
   const base = basename(normalizedArtifact)
-  if (!isAbsolute(normalizedArtifact) || (base !== 'session.jsonl' && base !== 'session.jsonl.zstd')) {
-    throw new Error(`refusing to delete unexpected session artifact shape: '${base}'`)
+  if (!isAbsolute(normalizedArtifact)) {
+    throw new UnsafeSessionArtifactError('relative_path', 'session artifact path must be absolute')
+  }
+  if (!SESSION_ARTIFACT_RE.test(base)) {
+    throw new UnsafeSessionArtifactError('filename', `unexpected session artifact filename: '${base}'`)
   }
   const sessionDir = dirname(normalizedArtifact)
   if (!sessionDir || sessionDir === dirname(sessionDir)) {
-    throw new Error('refusing to delete session directory at filesystem root')
+    throw new UnsafeSessionArtifactError('filesystem_root', 'session directory is at filesystem root')
   }
   if (basename(sessionDir) !== sessionId) {
-    throw new Error(`refusing to delete session directory not owned by '${sessionId}'`)
+    throw new UnsafeSessionArtifactError('session_directory', 'session directory does not match session id')
   }
-  // Never delete from inside the plugin's own config/cache home or the user's
-  // home root directly: session logs live under the persistence root, one
-  // directory per session. A locate() pointing here means a backend bug.
-  const homeNorm = normalize(homedir())
-  const dshHomeNorm = normalize(DSH_HOME)
-  if (sessionDir === homeNorm || sessionDir === dshHomeNorm ||
-    sessionDir === join(dshHomeNorm, sep)) {
-    throw new Error('refusing to delete session directory at home/config root')
+  if (samePath(sessionDir, homedir()) || samePath(sessionDir, DSH_HOME) ||
+    samePath(sessionDir, join(DSH_HOME, sep))) {
+    throw new UnsafeSessionArtifactError('protected_root', 'session directory is at home/config root')
   }
-  try {
-    const artStat = await lstat(normalizedArtifact).catch(() => null)
-    if (artStat && typeof artStat.isSymbolicLink === 'function' && artStat.isSymbolicLink()) {
-      throw new Error('refusing to delete symlinked session artifact')
+  const dirStat = await lstatIfPresent(sessionDir)
+  const realDir = dirStat ? await realpath(sessionDir) : null
+  const expectedDir = dirStat ? join(await realpath(dirname(sessionDir)), basename(sessionDir)) : null
+  // Compare resolved locations too: Windows junctions (and filesystem wrappers)
+  // can report a directory rather than isSymbolicLink() for a redirected path.
+  if (dirStat && (dirStat.isSymbolicLink() || !samePath(realDir, expectedDir))) {
+    throw new UnsafeSessionArtifactError('symlink_directory', 'session directory is a symlink')
+  }
+  if (dirStat && !dirStat.isDirectory()) {
+    throw new UnsafeSessionArtifactError('session_directory', 'session directory is not a directory')
+  }
+  const sibling = base.endsWith('.zstd') ? base.slice(0, -'.zstd'.length) : base + '.zstd'
+  const names = dirStat ? await readdir(sessionDir) : []
+  // Retained predecessors are still discoverable by DSH after a restart.
+  // Include all canonical generations (and both encodings), or deletion of
+  // only the selected vN artifact would let the old session reappear.
+  const candidates = new Set([base, sibling, ...names.filter(name => SESSION_ARTIFACT_RE.test(name))])
+  const artifacts = []
+  for (const name of candidates) {
+    const path = join(sessionDir, name)
+    const info = await lstatIfPresent(path)
+    if (!info) continue
+    if (info.isSymbolicLink() || !samePath(await realpath(path), join(realDir, name))) {
+      throw new UnsafeSessionArtifactError('symlink_artifact', 'session artifact is a symlink')
     }
-    const dirStat = await lstat(sessionDir).catch(() => null)
-    if (dirStat && typeof dirStat.isSymbolicLink === 'function' && dirStat.isSymbolicLink()) {
-      throw new Error('refusing to delete symlinked session directory')
+    if (!info.isFile()) {
+      throw new UnsafeSessionArtifactError('artifact_type', 'session artifact is not a regular file')
     }
-  } catch (e) {
-    if (e && /refusing to delete symlinked/.test(e.message || '')) throw e
-    // lstat failing (file already gone) is fine — rm handles absence below.
+    artifacts.push(path)
   }
-  artifactPath = normalizedArtifact
+  if (!artifacts.length) {
+    try { await cleanupWorkspaceAfterDelete(ctx, sessionId) } catch {}
+    throw new SessionNotFoundError(sessionId)
+  }
 
-  // 5. Remove. The session dir owns only this session's artifacts
-  // (root/<project>/<sessionId>/session.jsonl[.zstd]), so rm recursive on the
-  // dir is bounded. Try the opposite-compression sibling too (harmless if the
-  // backend guarantees a single encoding — rm force ignores absence).
-  const sibling = base === 'session.jsonl.zstd'
-    ? join(sessionDir, 'session.jsonl')
-    : join(sessionDir, 'session.jsonl.zstd')
-  let removed = false
-  try {
-    await stat(artifactPath)
-    removed = true
-  } catch {
-    // Primary artifact already absent — still try the sibling before 404, so
-    // a half-migrated (recompressed) session still deletes cleanly.
-    try {
-      await stat(sibling)
-      removed = true
-    } catch {}
-  }
-  try { await rm(sibling, { force: true }) } catch {}
-  try { await rm(artifactPath, { force: true }) } catch {}
-  // Prune the now-empty session dir (ignore when non-empty: future
-  // session-local artifacts must survive).
+  // 5. Remove only the fully preflighted files. I/O failures must surface as
+  // failures, rather than hiding a session whose log could not be removed.
+  for (const path of artifacts) await rm(path, { force: true })
   try {
     const rest = await readdir(sessionDir)
     if (rest.length === 0) await rmdir(sessionDir)
   } catch {}
-  if (!removed) {
-    // Neither encoding existed — file already gone. Still detach+archive so a
-    // previously-deleted session never lingers as a clickable ghost, then
-    // report 404 so the client can inform rather than pretend.
-    try { await cleanupWorkspaceAfterDelete(ctx, sessionId) } catch {}
-    throw new SessionNotFoundError(sessionId)
-  }
 
-  // File is gone: detach from workspaces + archive (official hide feed) so the
-  // row disappears immediately instead of staying clickable → "not found".
   try { await cleanupWorkspaceAfterDelete(ctx, sessionId) } catch {}
   evictPluginCaches(sessionId)
-  return { path: artifactPath }
+  return { path: normalizedArtifact }
 }
 
 export function apply(ctx) {
@@ -879,15 +893,15 @@ export function apply(ctx) {
             if (e instanceof SessionNotFoundError) {
               return sendJson(res, 404, { error: 'session not found' })
             }
+            if (e instanceof UnsafeSessionArtifactError) {
+              return sendJson(res, 422, { error: e.message, reason: e.reason, cause: e.cause })
+            }
             const msg = String((e && e.message) || e || '')
             if (/not found|no such|unknown session/i.test(msg)) {
               return sendJson(res, 404, { error: 'session not found' })
             }
             if (/persistence backend is unavailable|cannot locate session file/i.test(msg)) {
               return sendJson(res, 501, { error: 'delete unavailable for this backend' })
-            }
-            if (/refusing to delete/i.test(msg)) {
-              return sendJson(res, 500, { error: 'delete refused: unexpected artifact shape' })
             }
             throw e
           }

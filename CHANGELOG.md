@@ -4,6 +4,18 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本遵循语义化版本。
 
+## [Unreleased]
+
+### 修复
+
+- **多行消息回填保留方向键编辑**（[#1](https://github.com/Heeweelee/dsh-session-plugin/issues/1)）：仅在输入框首行按 `↑` 时进入或继续历史回填；回填态下仅在末行按 `↓` 时切换下一条或恢复草稿。文本选区、输入法候选和带修饰键的方向键交还编辑器，兼容 textarea 与 Lexical 输入框。
+- **支持带存储版本号的会话文件**（[#2](https://github.com/Heeweelee/dsh-session-plugin/issues/2)）：删除白名单接受 `session.v4.jsonl.zstd` 等 `session[.vN].jsonl[.zstd]` 形态（N 为无前导零的正整数）。清理同一会话目录内全部规范命名的日志版本及两种压缩形态，防止迁移保留的旧日志在重启后重新出现；非日志附件保留。优先读取新版 persistence 快照的实际文件位置，兼容旧版 `locate(header)`。
+- **删除拒绝原因可见**：绝对路径、会话目录归属、普通文件与 symlink/junction 检查在删除前全部完成；拒绝时返回 `422`、`reason: unsafe_artifact` 和具体 `cause`，客户端显示对应说明。文件移除失败时报告错误，避免未删除的会话被当作删除成功。
+
+### 开发
+
+- 增加基于 Node 原生测试框架的删除路由与历史回填回归测试，使用 `npm test` 运行，无需新增依赖。
+
 ## [0.1.11] - 2026-09-05
 
 ### 变更

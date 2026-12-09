@@ -1,0 +1,264 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import vm from 'node:vm'
+
+const source = readFileSync(new URL('../dist/client.js', import.meta.url), 'utf8')
+
+// Behavior doubles for the bundle's hooks and DOM reads. These deliberately do
+// not render a UI or claim to verify Chromium/Lexical's actual line geometry.
+function createHarness({ kind = 'lexical', draft = '', history = ['older', 'first\nsecond\nthird'], wrap = 'off' } = {}) {
+  const listeners = new Map()
+  const hooks = []
+  const effects = []
+  const cleanups = []
+  const writes = []
+  let cursor = 0
+  let dirty = false
+  let tree
+  let Hook
+  let plugin
+  let text = draft
+  let caretLine = 0
+  let visualLines = 1
+  let selection
+  let geometry = true
+  const textNode = { nodeType: 3 }
+  const surface = {
+    tagName: kind === 'textarea' ? 'TEXTAREA' : 'DIV',
+    wrap,
+    value: draft,
+    textContent: draft,
+    hasAttribute: key => key === 'data-phase' || (kind === 'lexical' && key === 'data-composer-input'),
+    getAttribute: key => key === 'role' ? 'textbox' : null,
+    contains: node => node === surface || node === textNode,
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end },
+    focus() { document.activeElement = surface },
+  }
+  function rect(line, width = 100) { return { top: line * 20, bottom: line * 20 + 16, height: 16, width } }
+  const document = {
+    activeElement: surface,
+    querySelector: () => surface,
+    addEventListener(type, fn) { listeners.set(type, fn) },
+    removeEventListener(type, fn) { if (listeners.get(type) === fn) listeners.delete(type) },
+    getSelection: () => selection,
+    createRange: () => ({
+      selectNodeContents() {},
+      getClientRects: () => geometry ? Array.from({ length: visualLines }, (_, i) => rect(i)) : [],
+    }),
+  }
+  surface.ownerDocument = document
+  function setCaret(position, { end = position, line, lines, outside = false, measurable = true } = {}) {
+    surface.selectionStart = position
+    surface.selectionEnd = end
+    visualLines = lines ?? text.split('\n').length
+    caretLine = line ?? text.slice(0, position).split('\n').length - 1
+    geometry = measurable
+    const node = outside ? {} : textNode
+    const range = {
+      startContainer: node, endContainer: node, startOffset: position, endOffset: end,
+      collapsed: position === end,
+      getClientRects: () => geometry ? [rect(caretLine, 0)] : [],
+    }
+    selection = {
+      rangeCount: 1, isCollapsed: position === end,
+      anchorNode: node, focusNode: node,
+      getRangeAt: () => range,
+    }
+  }
+  setCaret(text.length)
+  const React = {
+    useRef(initial) {
+      const index = cursor++
+      return hooks[index] ||= { current: initial }
+    },
+    useState(initial) {
+      const index = cursor++
+      if (!(index in hooks)) hooks[index] = typeof initial === 'function' ? initial() : initial
+      return [hooks[index], value => { hooks[index] = typeof value === 'function' ? value(hooks[index]) : value; dirty = true }]
+    },
+    useEffect(fn, deps) {
+      const index = cursor++
+      const previous = hooks[index]
+      if (!previous || !deps || deps.some((value, i) => value !== previous.deps[i])) {
+        hooks[index] = { deps }
+        effects.push(() => {
+          if (previous?.cleanup) previous.cleanup()
+          hooks[index].cleanup = fn()
+        })
+      }
+    },
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat() }),
+  }
+  const window = {
+    __ModuleLoader__: { load: spec => { plugin = spec.factory(name => { assert.equal(name, 'react'); return React }) } },
+    getSelection: () => selection,
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    setTimeout: () => 1, clearTimeout() {},
+  }
+  vm.runInNewContext(source, {
+    window, document, console,
+    fetch: async () => ({ ok: true, json: async () => ({ history, limit: 100 }) }),
+  }, { filename: 'dsh-session-plugin/client.js' })
+  plugin.apply({
+    effect(fn) { cleanups.push(fn()) }, timeout() {},
+    slots: {
+      inject(name, fn) { fn() },
+      register(meta, component) { if (meta.id === 'input-history') Hook = component; return () => {} },
+    },
+  })
+  const props = {
+    sessionId: 'test-session',
+    useInput: selector => selector({ draft: text }),
+    inputActions: { setDraft(value) {
+      writes.push(value)
+      if (text === value) return
+      text = value
+      surface.value = value
+      surface.textContent = value
+      setCaret(value.length)
+      dirty = true
+    } },
+  }
+  function render() {
+    cursor = 0
+    dirty = false
+    tree = Hook(props)
+    while (effects.length) effects.shift()()
+  }
+  async function settle() {
+    for (let i = 0; i < 8; i++) {
+      await Promise.resolve()
+      if (dirty) render()
+    }
+  }
+  render()
+  return {
+    surface, document, writes, setCaret, settle,
+    get draft() { return text },
+    get recallLabel() { return tree.children.find(child => child.props.key === 'recall').children[0] },
+    get selection() { return selection },
+    async key(key, extra = {}) {
+      const event = { key, prevented: false, stopped: false,
+        preventDefault() { this.prevented = true }, stopPropagation() { this.stopped = true }, ...extra }
+      listeners.get('keydown')(event)
+      await settle()
+      return event
+    },
+    async recallButton() { tree.children.find(child => child.props.key === 'recall').props.onClick(); await settle() },
+    dispose() {
+      for (const hook of hooks) if (hook?.cleanup) hook.cleanup()
+      for (const cleanup of cleanups) if (cleanup) cleanup()
+    },
+  }
+}
+
+for (const kind of ['textarea', 'lexical']) {
+  test(`${kind}: after recalling multiline history, middle-line arrows edit instead of recalling`, async t => {
+    const h = createHarness({ kind })
+    t.after(h.dispose)
+    await h.settle()
+    assert.equal((await h.key('ArrowUp')).prevented, true)
+    assert.equal(h.draft, 'first\nsecond\nthird')
+    h.setCaret(9)
+    assert.equal((await h.key('ArrowUp')).prevented, false)
+    assert.equal((await h.key('ArrowDown')).prevented, false)
+    assert.deepEqual(h.writes, ['first\nsecond\nthird'])
+    h.setCaret(2)
+    assert.equal((await h.key('ArrowUp')).prevented, true)
+    assert.equal(h.draft, 'older')
+  })
+
+  test(`${kind}: first-line recall stashes a multiline draft and last-line Down restores it`, async t => {
+    const h = createHarness({ kind, draft: 'my\ndraft' })
+    t.after(h.dispose)
+    await h.settle()
+    assert.equal((await h.key('ArrowUp')).prevented, false)
+    h.setCaret(1)
+    assert.equal((await h.key('ArrowUp')).prevented, true)
+    h.setCaret(h.draft.length)
+    assert.equal((await h.key('ArrowDown')).prevented, true)
+    assert.equal(h.draft, 'my\ndraft')
+    assert.equal((await h.key('ArrowDown')).prevented, false)
+  })
+
+  test(`${kind}: selections, IME and modified arrows keep editor control`, async t => {
+    const h = createHarness({ kind, draft: 'draft' })
+    t.after(h.dispose)
+    await h.settle()
+    h.setCaret(0, { end: 3 })
+    assert.equal((await h.key('ArrowUp')).prevented, false)
+    h.setCaret(0)
+    for (const extra of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }, { altKey: true }, { ctrlKey: true }, { metaKey: true }]) {
+      const event = await h.key('ArrowUp', extra)
+      assert.equal(event.prevented, false, JSON.stringify(extra))
+      assert.equal(event.stopped, false)
+    }
+    assert.deepEqual(h.writes, [])
+  })
+
+  test(`${kind}: header recall button works from the middle of the draft`, async t => {
+    const h = createHarness({ kind, draft: 'my\ndraft' })
+    t.after(h.dispose)
+    await h.settle()
+    h.setCaret(4)
+    await h.recallButton()
+    assert.equal(h.draft, 'first\nsecond\nthird')
+    h.setCaret(h.draft.length)
+    await h.key('ArrowDown')
+    assert.equal(h.draft, 'my\ndraft')
+  })
+}
+
+test('restoring an identical draft clears the history position indicator', async t => {
+  const h = createHarness({ draft: 'same', history: ['older', 'same'] })
+  t.after(h.dispose)
+  await h.settle()
+  await h.recallButton()
+  assert.equal(h.recallLabel, '↑ 历史 2/2')
+  assert.equal((await h.key('ArrowDown')).prevented, true)
+  assert.equal(h.draft, 'same')
+  assert.equal(h.recallLabel, '↑ 历史 2')
+})
+
+test('Lexical: soft-wrapped visual lines take priority over history', async t => {
+  const h = createHarness({ draft: 'a long soft wrapped message', history: ['older'] })
+  t.after(h.dispose)
+  await h.settle()
+  h.setCaret(15, { line: 1, lines: 3 })
+  assert.equal((await h.key('ArrowUp')).prevented, false)
+  h.setCaret(2, { line: 0, lines: 3 })
+  assert.equal((await h.key('ArrowUp')).prevented, true)
+  h.setCaret(1, { line: 0, lines: 2 })
+  assert.equal((await h.key('ArrowDown')).prevented, false)
+  h.setCaret(4, { line: 1, lines: 2 })
+  assert.equal((await h.key('ArrowDown')).prevented, true)
+})
+
+test('Lexical: missing, foreign or unmeasurable selection is not intercepted', async t => {
+  const h = createHarness({ draft: 'draft' })
+  t.after(h.dispose)
+  await h.settle()
+  h.setCaret(0, { outside: true })
+  assert.equal((await h.key('ArrowUp')).prevented, false)
+  h.setCaret(0, { measurable: false })
+  assert.equal((await h.key('ArrowUp')).prevented, false)
+  h.setCaret(0)
+  h.selection.rangeCount = 0
+  assert.equal((await h.key('ArrowUp')).prevented, false)
+  assert.deepEqual(h.writes, [])
+})
+
+test('textarea: wrapped input requires an absolute edge when visual geometry is unavailable', async t => {
+  const h = createHarness({ kind: 'textarea', wrap: 'soft', draft: 'a long soft wrapped message' })
+  t.after(h.dispose)
+  await h.settle()
+  h.setCaret(15)
+  assert.equal((await h.key('ArrowUp')).prevented, false)
+  h.setCaret(0)
+  assert.equal((await h.key('ArrowUp')).prevented, true)
+  h.setCaret(9)
+  assert.equal((await h.key('ArrowDown')).prevented, false)
+  h.setCaret(h.draft.length)
+  assert.equal((await h.key('ArrowDown')).prevented, true)
+})

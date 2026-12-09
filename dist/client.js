@@ -53,7 +53,9 @@ window.__ModuleLoader__.load({
           // to the status-only message.
           return r.json().catch(function () { return null }).then(function (d) {
             var reason = d && typeof d.reason === 'string' && d.reason ? ' ' + d.reason : ''
-            throw new Error('HTTP ' + r.status + reason)
+            var error = new Error('HTTP ' + r.status + reason)
+            if (d && typeof d.cause === 'string') error.cause = d.cause
+            throw error
           })
         }
         return r.json()
@@ -465,6 +467,7 @@ window.__ModuleLoader__.load({
           } else {
             programmaticSet(hist[cur])
           }
+          setListTick(function (x) { return x + 1 })
           return true
         }
 
@@ -553,23 +556,65 @@ window.__ModuleLoader__.load({
           return true
         }
 
+        // Prefer editing inside the buffer. Textareas expose offsets but no
+        // caret geometry: when wrapping is enabled only absolute start/end is
+        // unambiguous. Lexical's DOM ranges include the rendered (soft) lines.
+        function atRecallBoundary(el, up) {
+          try {
+            if (isNativeTextarea(el)) {
+              var start = el.selectionStart
+              var end = el.selectionEnd
+              var value = el.value
+              if (typeof value !== 'string' || !Number.isInteger(start) || start !== end
+                || start < 0 || start > value.length) return false
+              if (el.wrap !== 'off') return up ? start === 0 : end === value.length
+              return up ? value.slice(0, start).indexOf('\n') === -1
+                : value.slice(end).indexOf('\n') === -1
+            }
+            var doc = el.ownerDocument || document
+            var selection = doc.getSelection()
+            if (!selection || selection.rangeCount !== 1 || !selection.isCollapsed
+              || !el.contains(selection.anchorNode) || !el.contains(selection.focusNode)) return false
+            var caret = selection.getRangeAt(0)
+            if (!caret.collapsed || !el.contains(caret.startContainer)
+              || !el.contains(caret.endContainer)) return false
+            var caretRects = caret.getClientRects()
+            // Empty composers often contain just <p><br></p>, whose collapsed
+            // range has no rect. A known empty buffer has only one logical line.
+            if (!caretRects.length && el.textContent === '' && draftRef.current === '') return true
+            if (caretRects.length !== 1) return false
+            var current = caretRects[0]
+            if (!Number.isFinite(current.top) || !Number.isFinite(current.bottom)
+              || current.bottom <= current.top) return false
+            var contents = doc.createRange()
+            contents.selectNodeContents(el)
+            var rects = contents.getClientRects()
+            if (!rects.length) return false
+            var measured = false
+            for (var i = 0; i < rects.length; i++) {
+              var rect = rects[i]
+              if (!Number.isFinite(rect.top) || !Number.isFinite(rect.bottom)
+                || rect.bottom <= rect.top) continue
+              measured = true
+              // Ignore enclosing block boxes that span this caret's row. Text
+              // and <br> fragments strictly above/below prove another visual row.
+              if (up ? rect.bottom <= current.top + 1 : rect.top >= current.bottom - 1) return false
+            }
+            return measured
+          } catch (e) {
+            // Unknown selection/layout: leave navigation to the editor.
+            return false
+          }
+        }
+
         React.useEffect(function () {
           function onKey(e) {
             if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
-            // Accept both composer shapes (legacy <textarea> and the 2.0.4+
-            // Lexical contenteditable div); see isComposerSurface above. Hard-
-            // coding TEXTAREA here is what made every ↑/↓ press a silent no-op
-            // once DSH 2.0.4 replaced the textarea composer.
-            if (!isComposerSurface(document.activeElement)) return
-            // Never steal arrows from an in-flight IME composition (the candidate
-            // list uses them, and the draft may still read as empty mid-composition
-            // on a contenteditable). keyCode 229 covers engines that do not set
-            // isComposing on keydown.
-            if (e.isComposing || e.keyCode === 229) return
-            // Shell-style: ↓ outside recall still does nothing (let the editor
-            // move the caret across lines); ↑ always enters recall — a non-empty
-            // box is stashed first and restored on ↓-to-bottom (see doRecall).
+            var surface = document.activeElement
+            if (!isComposerSurface(surface) || e.defaultPrevented) return
+            if (e.isComposing || e.keyCode === 229 || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return
             if (e.key === 'ArrowDown' && recallRef.current === null) return
+            if (!atRecallBoundary(surface, e.key === 'ArrowUp')) return
             if (!doRecallRef.current(e.key === 'ArrowUp' ? 'up' : 'down')) return
             e.preventDefault()
             e.stopPropagation()
@@ -598,7 +643,7 @@ window.__ModuleLoader__.load({
           React.createElement('button', {
             key: 'recall',
             type: 'button',
-            title: '↑ 回填上一条 / ↓ 下一条（有草稿时会自动暂存，↓到底恢复）',
+            title: '点击回填上一条。键盘在首行按 ↑ 回填，回填后在末行按 ↓ 切换或恢复草稿。旧版自动换行输入框需将光标移到全文首尾。',
             style: BtnBase,
             onClick: function () { doRecallRef.current('up') },
           }, btnLabel),
@@ -701,6 +746,19 @@ window.__ModuleLoader__.load({
               if (msg.indexOf('jobs') !== -1) return '该会话有后台任务在跑：请等待任务完成后再删除。'
               if (msg.indexOf('running') !== -1) return '该会话正在生成中：请等待本轮完成后再删除。'
               return '该会话正忙：请等待生成/后台任务完成后再删除。'
+            }
+            if (msg.indexOf('HTTP 422 unsafe_artifact') !== -1) {
+              var causes = {
+                filename: '会话文件名格式不受支持',
+                relative_path: '会话文件路径不是绝对路径',
+                session_directory: '会话目录未通过校验',
+                filesystem_root: '会话目录位于文件系统根目录',
+                protected_root: '会话目录位于用户或配置根目录',
+                symlink_directory: '会话目录是符号链接',
+                symlink_artifact: '会话日志是符号链接',
+                artifact_type: '会话日志不是普通文件',
+              }
+              return '已拒绝删除：' + (causes[e.cause] || '会话文件路径未通过安全校验') + '。'
             }
             if (msg.indexOf('HTTP 404') !== -1) return '会话记录已不存在（可能已被删除）。'
             if (msg.indexOf('HTTP 501') !== -1) return '当前存储后端不支持删除（无法定位会话文件）。'
