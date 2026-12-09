@@ -7,12 +7,15 @@ const source = readFileSync(new URL('../dist/client.js', import.meta.url), 'utf8
 
 // Behavior doubles for the bundle's hooks and DOM reads. These deliberately do
 // not render a UI or claim to verify Chromium/Lexical's actual line geometry.
-function createHarness({ kind = 'lexical', draft = '', history = ['older', 'first\nsecond\nthird'], wrap = 'off' } = {}) {
+function createHarness({ kind = 'lexical', draft = '', history = ['older', 'first\nsecond\nthird'], phase, wrap = 'off', services = {}, deleted = [] } = {}) {
   const listeners = new Map()
   const hooks = []
   const effects = []
   const cleanups = []
   const writes = []
+  const timers = new Map()
+  const requests = []
+  let timerId = 0
   let cursor = 0
   let dirty = false
   let tree
@@ -100,13 +103,18 @@ function createHarness({ kind = 'lexical', draft = '', history = ['older', 'firs
     __ModuleLoader__: { load: spec => { plugin = spec.factory(name => { assert.equal(name, 'react'); return React }) } },
     getSelection: () => selection,
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-    setTimeout: () => 1, clearTimeout() {},
+    setTimeout(fn, delay) { timers.set(++timerId, { fn, delay }); return timerId },
+    clearTimeout(id) { timers.delete(id) },
   }
   vm.runInNewContext(source, {
     window, document, console,
-    fetch: async () => ({ ok: true, json: async () => ({ history, limit: 100 }) }),
+    fetch: async path => {
+      requests.push(path)
+      return { ok: true, json: async () => path.endsWith('/deleted') ? { ids: deleted } : { history, limit: 100 } }
+    },
   }, { filename: 'dsh-session-plugin/client.js' })
   plugin.apply({
+    get: name => services[name],
     effect(fn) { cleanups.push(fn()) }, timeout() {},
     slots: {
       inject(name, fn) { fn() },
@@ -119,7 +127,7 @@ function createHarness({ kind = 'lexical', draft = '', history = ['older', 'firs
   })
   const props = {
     sessionId: 'test-session',
-    useInput: selector => selector({ draft: text }),
+    useInput: selector => selector({ draft: text, phase }),
     inputActions: { setDraft(value) {
       writes.push(value)
       if (text === value) return
@@ -144,7 +152,23 @@ function createHarness({ kind = 'lexical', draft = '', history = ['older', 'firs
   }
   render()
   return {
-    surface, document, writes, setCaret, settle,
+    surface, document, writes, setCaret, settle, requests,
+    async updateInput(nextDraft, nextPhase = phase, sessionId = props.sessionId) {
+      text = nextDraft
+      phase = nextPhase
+      props.sessionId = sessionId
+      surface.value = text
+      surface.textContent = text
+      setCaret(text.length)
+      render()
+      await settle()
+    },
+    async runTimers(delay) {
+      for (const [id, timer] of [...timers]) {
+        if (timer.delay === delay) { timers.delete(id); timer.fn() }
+      }
+      await settle()
+    },
     get draft() { return text },
     get recallLabel() { return tree.children.find(child => child.props.key === 'recall').children[0] },
     get selection() { return selection },
@@ -176,6 +200,107 @@ function createHarness({ kind = 'lexical', draft = '', history = ['older', 'firs
     },
   }
 }
+
+test('deleted sessions stay out of catalog baselines and removal events sync other tabs', async t => {
+  const ids = ['deleted-row', 'keep-row', 'other-tab-row']
+  const baseline = { ids, byId: Object.fromEntries(ids.map(id => [id, { id }])) }
+  let snapshot = baseline
+  let onRemoved
+  const listeners = new Set()
+  const list = {
+    getSnapshot: () => snapshot,
+    set(value) { snapshot = value; for (const listener of listeners) listener() },
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+  }
+  const deleted = ['deleted-row']
+  const services = {
+    sessions: { list },
+    remote: { $on(event, callback) { assert.equal(event, 'api-session/removed'); onRemoved = callback } },
+  }
+  const h = createHarness({ services, deleted })
+  t.after(h.dispose)
+  await h.settle()
+  assert.deepEqual([...snapshot.ids], ['keep-row', 'other-tab-row'])
+  list.set(baseline)
+  assert.equal(snapshot.byId['deleted-row'], undefined)
+  assert.deepEqual([...snapshot.ids], ['keep-row', 'other-tab-row'])
+  deleted.push('other-tab-row')
+  await onRemoved('other-tab-row')
+  assert.deepEqual([...snapshot.ids], ['keep-row'])
+  assert.equal(snapshot.byId['other-tab-row'], undefined)
+})
+
+test('a rejected send with a retained draft is recalled after clearing and switching sessions', async t => {
+  const h = createHarness({ phase: 'plain', history: ['older'] })
+  t.after(h.dispose)
+  await h.settle()
+  await h.updateInput('failed request', 'sending')
+  assert.equal(h.recallLabel, '↑ 历史 1')
+  await h.updateInput('failed request', 'plain')
+  assert.equal(h.recallLabel, '↑ 历史 2')
+  await h.updateInput('', 'plain')
+  await h.runTimers(250)
+  await h.runTimers(2100)
+  await h.updateInput('', 'plain', 'different-session')
+  assert.equal(h.recallLabel, '↑ 历史 1')
+  await h.updateInput('', 'plain', 'test-session')
+  assert.equal((await h.key('ArrowUp')).prevented, true)
+  assert.equal(h.draft, 'failed request')
+})
+
+test('typing and manual clearing do not produce history on modern or legacy hosts', async t => {
+  for (const phase of ['plain', undefined]) {
+    const h = createHarness({ phase, history: ['older'] })
+    t.after(h.dispose)
+    await h.settle()
+    await h.updateInput('unsent draft')
+    await h.updateInput('')
+    assert.equal(h.recallLabel, '↑ 历史 1')
+    await h.runTimers(250)
+    assert.equal(h.recallLabel, '↑ 历史 1')
+    assert.equal((await h.key('ArrowUp')).prevented, true)
+    assert.equal(h.draft, 'older')
+    assert.equal((await h.key('ArrowDown')).prevented, true)
+    await h.runTimers(250)
+    assert.equal(h.requests.filter(path => path.includes('refresh=1')).length, 1)
+  }
+})
+
+test('successful sends refresh durable history on modern and legacy hosts while the next draft is typed', async t => {
+  for (const phase of ['plain', undefined]) {
+    const history = ['older']
+    const h = createHarness({ phase, history })
+    t.after(h.dispose)
+    await h.settle()
+    await h.updateInput('sent', phase === 'plain' ? 'sending' : undefined)
+    await h.updateInput('', phase)
+    await h.updateInput('next draft', phase)
+    await h.runTimers(250)
+    assert.equal(h.recallLabel, '↑ 历史 1')
+    history.push('sent')
+    await h.runTimers(2100)
+    assert.equal(h.recallLabel, '↑ 历史 2')
+    await h.recallButton()
+    assert.equal(h.draft, 'sent')
+  }
+})
+
+test('subsequent durable sends appear ahead of a failed attempt', async t => {
+  const history = ['older']
+  const h = createHarness({ phase: 'plain', history })
+  t.after(h.dispose)
+  await h.settle()
+  await h.updateInput('failed', 'sending')
+  await h.updateInput('failed', 'plain')
+  await h.updateInput('later success', 'sending')
+  await h.updateInput('', 'plain')
+  history.push('later success')
+  await h.runTimers(250)
+  await h.recallButton()
+  assert.equal(h.draft, 'later success')
+  await h.recallButton()
+  assert.equal(h.draft, 'failed')
+})
 
 test('history dropdown renders in the shell overlay and supports search and recall', async t => {
   const h = createHarness()

@@ -23,7 +23,7 @@ after(async () => {
 
 async function fixture(t, { primary = 'session.v4.jsonl.zstd', snapshot = false, running = false, jobs = [], live = false } = {}) {
   const owned = await mkdtemp(join(root, 'case-'))
-  const id = 'session-1'
+  const id = basename(owned)
   const dir = join(owned, 'workspace', id)
   await mkdir(dir, { recursive: true })
   const header = { id, cwd: owned }
@@ -41,10 +41,13 @@ async function fixture(t, { primary = 'session.v4.jsonl.zstd', snapshot = false,
   const disposers = []
   const ctx = {
     get: name => services[name],
+    emit(event, value) { calls.push([event, value]) },
     sessionQuery: { listSessions: async () => [{ header }] },
     workspaceRegistry: {
       list: async () => [{ detachSession: async value => { calls.push(['detach', value]) } }],
       archiveSession: async value => { calls.push(['archive', value]) },
+      unarchiveSession: async value => { calls.push(['unarchive', value]) },
+      unpinSession: async value => { calls.push(['unpin', value]) },
     },
     webServer: { register(route) { routes.set(route.path, route.handler); return () => routes.delete(route.path) } },
     effect(fn) { disposers.push(fn()) },
@@ -55,6 +58,7 @@ async function fixture(t, { primary = 'session.v4.jsonl.zstd', snapshot = false,
     const req = Readable.from([Buffer.from(JSON.stringify(body))])
     req.headers = { host: 'localhost', ...(csrf ? { 'x-dsh-csrf': '1' } : {}) }
     req.method = method
+    req.url = '/api/dsh-session-plugin/' + route + '?sessionId=' + id
     req.socket = {}
     let response
     const res = { statusCode: 0, setHeader() {}, end(value) { response = JSON.parse(value) } }
@@ -78,9 +82,37 @@ for (const primary of ['session.jsonl', 'session.jsonl.zstd', 'session.v4.jsonl'
     assert.equal((await f.request()).status, 200)
     await f.absent(primary)
     await f.absent(sibling)
-    assert.deepEqual(f.calls, [['detach', f.id], ['archive', f.id]])
+    assert.deepEqual(f.calls, [['api-session/removed', f.id], ['detach', f.id], ['unpin', f.id], ['unarchive', f.id]])
   })
 }
+
+test('a deleted live session is excluded from plugin history and listing after removal', async t => {
+  const f = await fixture(t, { live: true })
+  await f.put('session.v4.jsonl.zstd')
+  assert.equal((await f.request()).status, 200)
+  assert.deepEqual((await f.request({ route: 'sessions', method: 'GET' })).body.sessions, [])
+  assert.equal((await f.request({ route: 'history', method: 'GET' })).status, 404)
+  assert.ok((await f.request({ route: 'deleted', method: 'GET' })).body.ids.includes(f.id))
+  assert.equal((await f.request({ route: 'deleted' })).status, 405)
+})
+
+test('history includes accepted prompts that never reached the model and deduplicates admitted messages', async t => {
+  const f = await fixture(t)
+  const message = (id, text, kind = 'user', rpcId = id) => ({ id, content: [{ text }], source: { kind, rpcId } })
+  const failed = message('failed', 'failed before model admission')
+  const accepted = message('accepted', 'submitted text')
+  const repeat = message('repeat', 'final text')
+  f.ctx.sessionQuery.readSession = async () => ({ events: [
+    { type: 'user/message', data: { source: { kind: 'user' }, content: 'legacy' } },
+    { type: 'agent/inbox/spliced', data: { inserted: [failed, accepted, message('system', 'ignored', 'system')] } },
+    { type: 'user/message', data: message('different-id', 'final text', 'user', 'accepted') },
+    { type: 'agent/inbox/spliced', data: { inserted: [repeat] } },
+    { type: 'agent/inbox/spliced', data: { inserted: [] } },
+  ] })
+  const response = await f.request({ route: 'history', method: 'GET' })
+  assert.equal(response.status, 200)
+  assert.deepEqual(response.body.history, ['legacy', 'failed before model admission', 'final text', 'final text'])
+})
 
 test('delete removes retained generations so old logs cannot reappear, preserving unrelated files', async t => {
   const f = await fixture(t)

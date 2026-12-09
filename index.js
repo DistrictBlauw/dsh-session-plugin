@@ -11,13 +11,9 @@
 // the workspace view. File removal alone leaves a ghost row: the workspace
 // record still accounts the id and the client session list still holds the
 // summary, so clicking the leftover row fails with "session not found".
-// After a successful rm this plugin therefore also (best-effort, never fatal):
-//   1. detachSession on every workspace accounting the id (cleans the durable
-//      `sessionIds` record), then
-//   2. archiveSession (official hide feed — the client filters archived ids
-//      everywhere, so the row disappears immediately without a reload).
-// DSH itself exposes only `workspaceRegistry.archiveSession` (hide); there is
-// no official delete-session API, so the plugin resolves the backend-owned
+// After removing the files, publish a catalog removal, detach the workspace
+// membership and clear any archive or pin markers. DSH has no delete-session
+// API, so the plugin resolves the backend-owned
 // artifact and removes all canonical JSONL generations in its session directory
 // (plus the directory if empty). Busy sessions (a
 // turn running or background jobs active) are refused with 409 — idle and
@@ -46,6 +42,7 @@ export const inject = ['sessionQuery', 'workspaceRegistry', 'webServer']
 
 const ROUTE_HISTORY = '/api/dsh-session-plugin/history'
 const ROUTE_SESSIONS = '/api/dsh-session-plugin/sessions'
+const ROUTE_DELETED = '/api/dsh-session-plugin/deleted'
 // Canonical destructive route. ROUTE_ARCHIVE is kept as a legacy alias with
 // IDENTICAL destructive behavior since 0.1.8 (old clients still call it);
 // new clients call ROUTE_DELETE.
@@ -96,7 +93,7 @@ function truncateEntry(text) {
   return text.slice(0, maxCharsPerEntry) + '…（已截断）'
 }
 
-// { version: 2, sessions: { [sessionId]: { ts, history, limit } } } — history is
+// { version: 3, sessions: { [sessionId]: { ts, history, limit } } } — history is
 // the folded, capped + truncated user-message list, so the file stays small.
 // `limit` records the historyLimit the entry was folded with; a config change
 // invalidates stale entries instead of serving a permanently truncated list.
@@ -104,7 +101,7 @@ let diskCache = null
 
 function loadDiskCache() {
   if (disableDiskCache) {
-    diskCache = { version: 2, sessions: {} }
+    diskCache = { version: 3, sessions: {} }
     // disableDiskCache means "no plaintext on disk": remove a stale cache
     // file left by an earlier run instead of leaving it behind.
     try { unlinkSync(CACHE_PATH) } catch {}
@@ -112,17 +109,15 @@ function loadDiskCache() {
   }
   try {
     const raw = JSON.parse(readFileSync(CACHE_PATH, 'utf8'))
-    if (raw && (raw.version === 1 || raw.version === 2) && raw.sessions && typeof raw.sessions === 'object') {
-      // v1 entries lack `limit` — they are still readable but treated as stale
-      // when historyLimit differs (see readInputHistory); migrate version lazily.
-      raw.version = 2
+    // Rebuild older caches from the log so failed prompts are included too.
+    if (raw && raw.version === 3 && raw.sessions && typeof raw.sessions === 'object') {
       diskCache = raw
       return
     }
   } catch {
     // first boot / corrupt file → fresh state
   }
-  diskCache = { version: 2, sessions: {} }
+  diskCache = { version: 3, sessions: {} }
 }
 
 /** Remove `*.pid.ts.tmp` files left by a crashed atomicWriteJson. Runs even
@@ -242,11 +237,7 @@ async function readInputHistory(ctx, sessionId, force) {
     const mem = cacheGet(sessionId)
     if (mem !== undefined) return { history: capHistory(mem), limit: historyLimit }
     const dc = diskCache.sessions[sessionId]
-    // v1 entries lack `limit`: they were folded with the default window, so
-    // they are only fresh when historyLimit is still the default. Otherwise
-    // treat them as a miss so the slow path refills the full window once.
-    if (dc && Array.isArray(dc.history) && (dc.limit === historyLimit ||
-      (dc.limit === undefined && historyLimit === DEFAULT_HISTORY_LIMIT))) {
+    if (dc && Array.isArray(dc.history) && dc.limit === historyLimit) {
       cacheSet(sessionId, dc.history)
       return { history: capHistory(dc.history), limit: historyLimit }
     }
@@ -256,20 +247,34 @@ async function readInputHistory(ctx, sessionId, force) {
   try {
     const snap = await ctx.sessionQuery.readSession(sessionId)
     const events = (snap && Array.isArray(snap) ? snap : (snap && snap.events)) || []
+    // The inbox insertion is durable before model preparation starts. A failed
+    // preparation can leave only that insertion, without a user/message event.
+    const byIdentity = new Map()
     for (const ev of events) {
-      if (!ev || ev.type !== 'user/message' || !ev.data) continue
-      const src = ev.data.source
-      if (!src || src.kind !== 'user') continue
-      let text = ''
-      const content = ev.data.content
-      if (Array.isArray(content)) {
-        text = content.map((c) => (c && c.text ? c.text : '')).join('')
-      } else if (typeof content === 'string') {
-        text = content
-      } else if (content && typeof content.text === 'string') {
-        text = content.text
+      if (!ev?.data) continue
+      const inInbox = ev.type === 'agent/inbox/spliced'
+      const messages = inInbox ? ev.data.inserted : ev.type === 'user/message' ? [ev.data] : null
+      if (!Array.isArray(messages)) continue
+      for (const message of messages) {
+        const source = message?.source
+        if (source?.kind !== 'user' && source?.kind !== 'user-rpc') continue
+        const identity = typeof source.rpcId === 'string' ? `rpc:${source.rpcId}`
+          : typeof message.id === 'string' ? `id:${message.id}` : null
+        if (inInbox && !identity) continue
+        const content = message.content
+        const text = Array.isArray(content) ? content.map(part => typeof part?.text === 'string' ? part.text : '').join('')
+          : typeof content === 'string' ? content : content?.text
+        if (typeof text !== 'string' || !text) continue
+        const entry = truncateEntry(text)
+        if (identity && byIdentity.has(identity)) {
+          // A later admission or queue edit can carry the final text for this
+          // submission. Keep its original send position and avoid duplicates.
+          history[byIdentity.get(identity)] = entry
+        } else {
+          if (identity) byIdentity.set(identity, history.length)
+          history.push(entry)
+        }
       }
-      if (text) history.push(truncateEntry(text))
     }
   } catch {
     // The slow path failed; fall back to whatever the caches still hold so a
@@ -281,6 +286,8 @@ async function readInputHistory(ctx, sessionId, force) {
     return { history: [], limit: historyLimit }
   }
 
+  // A replay already in flight may finish after the deletion evicted caches.
+  if (deletedSessions.has(sessionId)) return { history: [], limit: historyLimit }
   const capped = capHistory(history)
   cacheSet(sessionId, capped)
   if (!disableDiskCache) {
@@ -462,17 +469,19 @@ function evictPluginCaches(sessionId) {
  * File removal alone leaves a ghost row: the workspace record still accounts
  * the id and the client session list still holds the summary, so the leftover
  * row stays clickable and opening it fails with "session not found".
- * This helper removes the id from every workspace (`detachSession`, cleans
- * the durable `sessionIds` record) and then hides it via the official
- * `archiveSession` feed (the client filters archived ids everywhere, so the
- * row disappears immediately without a reload).
- *
- * Never throws — file deletion already succeeded (or was already gone);
- * workspace cleanup must not turn that into a 500. An unknown-session
- * archive failure is expected when the header cache already dropped the id;
- * the detached accounting + session-list refresh still hide the row.
+ * Publish catalog removal before detaching membership, so the Workspace feed
+ * cannot move the row into Ungrouped first. An archive is still visible in
+ * DSH's archive views, so clear archive and pin markers instead of adding one.
+ * Cleanup is best-effort once the file is gone.
  */
+// DSH may retain an idle Agent after its files have been removed. Keep its
+// catalog ID retired for this Host lifetime, including across Client reloads.
+const deletedSessions = new Set()
+
 async function cleanupWorkspaceAfterDelete(ctx, sessionId) {
+  deletedSessions.add(sessionId)
+  evictPluginCaches(sessionId)
+  try { ctx.emit('api-session/removed', sessionId) } catch {}
   try {
     let registry = null
     try { registry = ctx.workspaceRegistry ?? null } catch { registry = null }
@@ -497,11 +506,8 @@ async function cleanupWorkspaceAfterDelete(ctx, sessionId) {
         } catch {}
       }
     } catch {}
-    try {
-      if (typeof registry.archiveSession === 'function') {
-        await registry.archiveSession(sessionId)
-      }
-    } catch {}
+    try { await registry.unpinSession?.(sessionId) } catch {}
+    try { await registry.unarchiveSession?.(sessionId) } catch {}
   } catch {}
 }
 
@@ -566,7 +572,7 @@ function agentBusyReason(ctx, sessionId) {
 
 /**
  * Permanently delete one session's local log directory AND remove it from
- * the workspace view (0.1.9+: file rm + detach + archive).
+ * the workspace catalog.
  *
  * Liveness is busy-based (0.1.11+), because merely *viewing* a session mounts
  * its agent and the mount lingers after the turn finishes — gating on
@@ -588,14 +594,8 @@ function agentBusyReason(ctx, sessionId) {
  *
  * Resolve the backend-owned artifact from the persistence snapshot or the
  * legacy locator. Validate the session directory and all canonical log files,
- * remove those files, then detach from every workspace and archive the ID to
- * update the visible list. Prune the session directory only if it is empty.
- *
- * Attachments are intentionally left alone. The
- * `archivedSessionIds` tombstone for the deleted id is kept on purpose: it is
- * the official hide mechanism (no unarchive API exists), it is invisible in
- * the UI, and after a restart the session is gone from persistence anyway —
- * documented in README.
+ * remove those files, then publish removal and clean workspace metadata.
+ * Prune the session directory only if it is empty. Attachments are preserved.
  *
  * Deleting the currently viewed idle session is allowed, but its in-memory
  * agent/session objects outlive the file (no public API unmounts them):
@@ -776,8 +776,7 @@ async function deleteSessionLocally(ctx, sessionId) {
     if (rest.length === 0) await rmdir(sessionDir)
   } catch {}
 
-  try { await cleanupWorkspaceAfterDelete(ctx, sessionId) } catch {}
-  evictPluginCaches(sessionId)
+  await cleanupWorkspaceAfterDelete(ctx, sessionId)
   return { path: normalizedArtifact }
 }
 
@@ -793,6 +792,7 @@ export function apply(ctx) {
             if (!isOriginSafe(req)) return sendJson(res, 403, { error: 'origin check failed' })
             const sessionId = readQuerySessionId(req)
             if (!sessionId) return sendJson(res, 400, { error: 'missing sessionId' })
+            if (deletedSessions.has(sessionId)) return sendJson(res, 404, { error: 'session not found' })
             let force = readQueryRefresh(req)
             let throttled = false
             if (force) {
@@ -813,6 +813,16 @@ export function apply(ctx) {
         },
       })
 
+      const offDeleted = ctx.webServer.register({
+        kind: 'exact',
+        path: ROUTE_DELETED,
+        handler(req, res) {
+          if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' })
+          if (!isOriginSafe(req)) return sendJson(res, 403, { error: 'origin check failed' })
+          sendJson(res, 200, { ids: [...deletedSessions] })
+        },
+      })
+
       const offSessions = ctx.webServer.register({
         kind: 'exact',
         path: ROUTE_SESSIONS,
@@ -821,7 +831,7 @@ export function apply(ctx) {
             if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' })
             if (!isOriginSafe(req)) return sendJson(res, 403, { error: 'origin check failed' })
             const sessions = await ctx.sessionQuery.listSessions()
-            // Hide archived (including just-deleted) ids: the workspace UI
+            // Hide archived ids: the workspace UI
             // filters them everywhere, and the title fallback must never
             // resurrect a deleted row via a name match.
             let archivedSet = null
@@ -838,7 +848,7 @@ export function apply(ctx) {
             for (const rec of sessions) {
               const id = rec && rec.header ? rec.header.id : undefined
               if (typeof id !== 'string' || !id) continue
-              if (archivedSet && archivedSet.has(id)) continue
+              if (deletedSessions.has(id) || archivedSet?.has(id)) continue
               ids.push(id)
             }
             // Bounded concurrency: avoid N sequential disk reads (titles) while
@@ -930,6 +940,7 @@ export function apply(ctx) {
       return () => {
         offHistory()
         offSessions()
+        offDeleted()
         offDelete()
         offArchive()
         clearSaveTimer()

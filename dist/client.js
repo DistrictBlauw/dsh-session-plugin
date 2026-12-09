@@ -103,6 +103,31 @@ window.__ModuleLoader__.load({
       // afterwards so a new message does not recreate its log file).
       var currentSidRef = { id: null }
       var subs = []
+      var deletedIds = new Set()
+      var sessionList = null
+
+      function filterDeletedSessions() {
+        if (!sessionList || !deletedIds.size) return
+        var snapshot = sessionList.getSnapshot()
+        var ids = snapshot.ids.filter(function (id) { return !deletedIds.has(id) })
+        var hidden = Object.keys(snapshot.byId).filter(function (id) { return deletedIds.has(id) })
+        if (ids.length === snapshot.ids.length && !hidden.length) return
+        var byId = Object.assign({}, snapshot.byId)
+        hidden.forEach(function (id) { delete byId[id] })
+        sessionList.set(Object.assign({}, snapshot, { ids: ids, byId: byId }))
+      }
+
+      function rememberDeleted(id) {
+        deletedIds.add(id)
+        failedHistory.delete(id)
+        filterDeletedSessions()
+      }
+
+      function syncDeletedSessions() {
+        return api('/api/dsh-session-plugin/deleted').then(function (data) {
+          if (Array.isArray(data.ids)) data.ids.forEach(rememberDeleted)
+        }).catch(function () {})
+      }
       // Number used to identify toasts: only the toast that created the timer
       // may clear it, so consecutive toasts don't cut each other short.
       var toastSeq = 0
@@ -170,6 +195,10 @@ window.__ModuleLoader__.load({
         return null
       }
 
+      // An admission rejected by the Host has no durable session event.
+      // Retain its text page-locally, including across session switches.
+      var failedHistory = new Map()
+
       function HistoryHook(props) {
         var historyRef = React.useRef([])
         var recallRef = React.useRef(null)
@@ -185,22 +214,8 @@ window.__ModuleLoader__.load({
 
         var cancelledRef = React.useRef(false)
 
-        // Two-layer history model (ghost-message fix): `confirmedRef` only ever
-        // holds entries verified against the host session log; texts that were
-        // merely TYPED then lost from the input box go to `pendingRef` first
-        // ({text, t}) and are promoted only once a forced host refresh actually
-        // sees them in the log. Entries neither seen nor refreshed away within
-        // PENDING_TTL_MS are dropped — a hand-cleared draft therefore never
-        // pollutes recall permanently, even when its text matches some older
-        // confirmed message verbatim.
         var confirmedRef = React.useRef([])
-        var pendingRef = React.useRef([])
-        var refreshingRef = React.useRef(false)
-        // Set when a programmatic clear is about to run as part of ↓ recall
-        // navigation; one-time latch so the draft watcher treats that emptying
-        // as an exit from recall, not as "user just sent this text".
-        var suppressSendWatchRef = React.useRef(false)
-        var PENDING_TTL_MS = 10000
+        var inputBeforeRef = React.useRef(null)
         // Stashed unsent draft: entering recall with a non-empty box parks the
         // draft here; leaving recall at the bottom restores it instead of blank.
         var stashedDraftRef = React.useRef(null)
@@ -259,34 +274,32 @@ window.__ModuleLoader__.load({
         }
 
         function rebuildHistory() {
-          var texts = []
-          for (var i = 0; i < pendingRef.current.length; i++) {
-            var pt = pendingRef.current[i].text
-            if (!isForgotten(pt)) texts.push(pt)
+          var confirmed = confirmedRef.current
+          var failed = failedHistory.get(props.sessionId) || []
+          var combined = confirmed.slice()
+          for (var i = failed.length - 1; i >= 0; i--) {
+            var entry = failed[i]
+            // Keep a subsequent confirmed send ahead of a failed attempt in
+            // recall order. If the host window no longer has the anchor, put
+            // the failed attempt before the retained confirmed entries.
+            var index = entry.after === undefined ? -1 : confirmed.lastIndexOf(entry.after)
+            combined.splice(index + 1, 0, entry.text)
           }
-          var base = applyForgotten(confirmedRef.current)
-          historyRef.current = capList(dedupeConsecutive(base.concat(texts)))
+          historyRef.current = capList(dedupeConsecutive(applyForgotten(combined)))
         }
 
-        // Fold a fresh host list into (confirmed, pending): a pending entry is
-        // dropped once the host log contains its text (promoted into the
-        // authoritative list) or once it ages past PENDING_TTL_MS. Membership
-        // (value-based, not position-based) keeps this correct when the recall
-        // window cap trims the head of both lists. Forgotten entries are
-        // filtered out of the confirmed view so force-refresh cannot resurrect
-        // a text the user explicitly removed from recall.
-        function reconcile(hostList) {
-          var p = pendingRef.current
-          var now = Date.now()
-          var remaining = []
-          for (var i = 0; i < p.length; i++) {
-            var seen = hostList.indexOf(p[i].text) !== -1
-            var expired = (now - p[i].t) >= PENDING_TTL_MS
-            if (!seen && !expired) remaining.push(p[i])
+        function rememberFailure(sid, text) {
+          var failed = failedHistory.get(sid) || []
+          var confirmed = confirmedRef.current
+          var after = confirmed[confirmed.length - 1]
+          var last = failed[failed.length - 1]
+          if (!last || last.text !== text || last.after !== after) {
+            failedHistory.delete(sid)
+            failedHistory.set(sid, capList(failed.concat([{ text: text, after: after }])))
+            if (failedHistory.size > 32) failedHistory.delete(failedHistory.keys().next().value)
           }
-          confirmedRef.current = dedupeConsecutive(hostList.slice())
-          pendingRef.current = remaining
-          return remaining.length
+          rebuildHistory()
+          setListTick(function (x) { return x + 1 })
         }
 
         React.useEffect(function () {
@@ -295,15 +308,16 @@ window.__ModuleLoader__.load({
           recallRef.current = null
           stashedDraftRef.current = null
           confirmedRef.current = []
-          pendingRef.current = []
+          inputBeforeRef.current = null
           historyRef.current = []
           setAnchor(null)
           var sid = props.sessionId
           if (!sid) { cancelledRef.current = true; return function () { cancelledRef.current = true } }
           try { currentSidRef.id = sid } catch (e) {}
           loadForgotten(sid)
-          // One bounded retry so a transient network blip at mount doesn't leave
-          // the session with an empty recall list until the next send.
+          rebuildHistory()
+          setListTick(function (x) { return x + 1 })
+          // Retry a transient history request failure on mount.
           function load(attempt) {
             var mySid = sid
             historyOf(mySid).then(function (d) {
@@ -329,75 +343,63 @@ window.__ModuleLoader__.load({
         var draft = props.useInput
           ? props.useInput(function (s) { return (s && s.draft) || '' })
           : ''
+        var phase = props.useInput
+          ? props.useInput(function (s) { return s && s.phase })
+          : undefined
         var draftRef = React.useRef('')
         draftRef.current = draft
         React.useEffect(function () {
           if (draft === '') recallRef.current = null
         }, [draft])
 
-        // Watch for draft emptying (message just sent, or input hand-cleared).
-        // The typed text goes to `pendingRef` first; a debounced forced refresh
-        // reconciles against the host log: only texts the log actually contains
-        // become confirmed history. A slow host query can never make the newest
-        // message vanish from recall (pending keeps it visible), and a
-        // hand-cleared draft dies on the first reconciliation instead of living
-        // forever in the local list.
-        // A ↓-recall exit (terminal clear) is NOT a send: it sets the one-time
-        // suppress latch before emptying, so the withdrawn text never re-enters
-        // the history as a ghost duplicate.
-        var prevDraftRef = React.useRef('')
+        // The ordinary-message submit plane freezes the draft in `sending`.
+        // Acceptance clears it; rejection returns the same draft to `plain`.
+        // Older hosts may not expose `sending`, so a draft clear only requests
+        // a host refresh and never contributes the cleared text on its own.
+        var refreshTick = React.useState(0)
+        var refreshRequestRef = React.useRef(null)
+        var skipRecallClearRef = React.useRef(false)
         React.useEffect(function () {
-          var prev = prevDraftRef.current
-          prevDraftRef.current = draft
-          if (prev === '' || draft !== '' || cancelledRef.current) return
-          if (suppressSendWatchRef.current) {
-            // Recall-navigation clear: just drop out of recall state quietly.
-            suppressSendWatchRef.current = false
-            recallRef.current = null
-            return
-          }
-          // draft just went non-empty → '' : send or manual clear. A real send
-          // abandons any stashed pre-recall draft (the user committed to the
-          // recalled text instead).
-          stashedDraftRef.current = null
-          pendingRef.current = pendingRef.current.concat([{ text: prev, t: Date.now() }])
-          rebuildHistory()
-          setListTick(function (x) { return x + 1 })
-          recallRef.current = null
+          var previous = inputBeforeRef.current
+          inputBeforeRef.current = { draft: draft, phase: phase }
           var sid = props.sessionId
-          if (!sid) return
-          var seq = loadSeqRef.current
-          function reconcileOnce(retriesLeft) {
-            if (cancelledRef.current || seq !== loadSeqRef.current) return
-            if (refreshingRef.current) {
-              // A previous force-refresh is still in flight: retry shortly
-              // instead of dropping this send's reconciliation on the floor.
-              if (retriesLeft > 0) {
-                window.setTimeout(function () { reconcileOnce(retriesLeft - 1) }, 800)
-              }
-              return
-            }
-            refreshingRef.current = true
-            // force=true re-folds the host log so the disk cache catches up
-            historyOf(sid, true).then(function (d) {
-              refreshingRef.current = false
-              if (cancelledRef.current || seq !== loadSeqRef.current) return
+          if (!sid || !previous || deletedIds.has(sid)) { skipRecallClearRef.current = false; return }
+          var recallClear = skipRecallClearRef.current && draft === ''
+          skipRecallClearRef.current = false
+          var finishedSend = previous.phase === 'sending' && phase === 'plain'
+          var cleared = previous.draft !== '' && draft === ''
+          if (!finishedSend && (!cleared || recallClear)) return
+          recallRef.current = null
+          stashedDraftRef.current = null
+          if (finishedSend && draft.trim() && draft === previous.draft) rememberFailure(sid, draft)
+          refreshRequestRef.current = { sid: sid, seq: loadSeqRef.current }
+          refreshTick[1](function (x) { return x + 1 })
+        }, [draft, phase, props.sessionId])
+
+        // Run separately from draft edits so typing the next message cannot
+        // cancel the preceding send's refresh. Retry once after the host's
+        // refresh-throttle window to pick up late writes or a throttled reply.
+        React.useEffect(function () {
+          var request = refreshRequestRef.current
+          if (!request || request.sid !== props.sessionId || request.seq !== loadSeqRef.current) return
+          var timer
+          var active = true
+          function refresh(retry) {
+            historyOf(request.sid, true).then(function (d) {
+              if (!active || request.seq !== loadSeqRef.current) return
               limitRef.current = d.limit || 100
-              reconcile(capList(applyForgotten(d.list)))
+              confirmedRef.current = dedupeConsecutive(capList(d.list))
               rebuildHistory()
               setListTick(function (x) { return x + 1 })
-              recallRef.current = null
-              // The new message may not be visible yet if the log write raced
-              // the forced read (or the host throttled us): one follow-up pass
-              // keeps pending visible rather than leaking it until expiry.
-              if (pendingRef.current.length > 0 && !d.throttled && retriesLeft > 0) {
-                window.setTimeout(function () { reconcileOnce(retriesLeft - 1) }, 1200)
+            }).catch(function () {}).then(function () {
+              if (retry && active && request.seq === loadSeqRef.current) {
+                timer = window.setTimeout(function () { refresh(false) }, 2100)
               }
-            }).catch(function () { refreshingRef.current = false })
+            })
           }
-          var timer = window.setTimeout(function () { reconcileOnce(2) }, 250)
-          return function () { window.clearTimeout(timer) }
-        }, [draft, props.sessionId])
+          timer = window.setTimeout(function () { refresh(true) }, 250)
+          return function () { active = false; window.clearTimeout(timer) }
+        }, [refreshTick[0], props.sessionId])
 
         var doRecallRef = React.useRef(null)
         function recallAt(index) {
@@ -458,14 +460,13 @@ window.__ModuleLoader__.load({
           }
           recallRef.current = cur
           if (cur === null) {
-            // Recall-terminal exit. Suppression flag BEFORE clearing: this is a
-            // ↓-navigation exit, not a send — the draft watcher must not push the
-            // withdrawn text into pending history (it would reappear as a ghost).
-            suppressSendWatchRef.current = true
             var stash = stashedDraftRef.current
             stashedDraftRef.current = null
             if (stash !== null && stash !== '') programmaticSet(stash)
-            else programmaticClear()
+            else {
+              skipRecallClearRef.current = draftRef.current !== ''
+              programmaticClear()
+            }
           } else {
             programmaticSet(hist[cur])
           }
@@ -817,12 +818,8 @@ window.__ModuleLoader__.load({
             if (!sid) return
             toast('正在彻底删除该会话的本地记录…（不可恢复）')
             deleteApi(sid).then(function () {
-              // Immediate hide without a full page reload (which would destroy
-              // the current composer draft). DOM hide is only the first layer:
-              // a React re-render would resurrect the row, so the session
-              // store is updated too (see below). Host already detached +
-              // archived the id, whose workspace feed hides the row even if
-              // the list pull below races it.
+              rememberDeleted(sid)
+              // Older hosts may lack the observable catalog.
               try {
                 if (rowEl && rowEl.style) rowEl.style.display = 'none'
               } catch (e) {}
@@ -835,10 +832,8 @@ window.__ModuleLoader__.load({
               try {
                 window.localStorage.removeItem('dsh-session-plugin:forgotten:' + sid)
               } catch (e) {}
-              // Drop the row from the client session manager so it never comes
-              // back as a clickable ghost ("session not found" on open), then
-              // pull a fresh baseline to confirm (cold ids vanish there; live
-              // ghosts stay hidden via the archived feed).
+              // Older hosts still benefit from the manager removal path.
+              // The observable catalog filter also covers later refreshes.
               try {
                 var sessSvc = null
                 try { sessSvc = (ctx && typeof ctx.get === 'function') ? ctx.get('sessions') : null } catch (e) { sessSvc = null }
@@ -846,7 +841,7 @@ window.__ModuleLoader__.load({
                 if (sessSvc) {
                   try { if (typeof sessSvc.handleSessionRemoved === 'function') sessSvc.handleSessionRemoved(sid) } catch (e) {}
                   try {
-                    if (typeof sessSvc.refresh === 'function') {
+                    if (!sessionList && typeof sessSvc.refresh === 'function') {
                       var r = sessSvc.refresh()
                       if (r && typeof r.catch === 'function') r.catch(function () {})
                     }
@@ -938,6 +933,21 @@ window.__ModuleLoader__.load({
       }
 
       ctx.effect(function () {
+        var sessions = ctx.get && ctx.get('sessions')
+        var list = sessions && sessions.list
+        var offList = null
+        var offRemoved = null
+        if (list && typeof list.set === 'function' && typeof list.getSnapshot === 'function' && typeof list.subscribe === 'function') {
+          sessionList = list
+          offList = list.subscribe(filterDeletedSessions)
+          void syncDeletedSessions()
+          // Verify the ID against the plugin's deletion set: normal Host
+          // disposal events can also mean an Agent went cold.
+          var remote = ctx.get && ctx.get('remote')
+          if (remote && typeof remote.$on === 'function') {
+            try { offRemoved = remote.$on('api-session/removed', syncDeletedSessions) } catch (e) {}
+          }
+        }
         function onCtx(e) {
           // Session rows (SessionNodeItem, SearchResultItem) carry
           // role="treeitem" + aria-selected; workspace/project group rows use
@@ -987,7 +997,12 @@ window.__ModuleLoader__.load({
           })
         }
         document.addEventListener('contextmenu', onCtx, true)
-        return function () { document.removeEventListener('contextmenu', onCtx, true) }
+        return function () {
+          document.removeEventListener('contextmenu', onCtx, true)
+          if (typeof offRemoved === 'function') offRemoved()
+          if (offList) offList()
+          sessionList = null
+        }
       })
 
       ctx.slots.inject('conversation.session.header.actions', function () {
