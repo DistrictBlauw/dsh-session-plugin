@@ -96,7 +96,7 @@ window.__ModuleLoader__.load({
     function archiveApi(sessionId) { return deleteApi(sessionId) }
 
     function apply(ctx) {
-      var store = { toast: null, menu: null }
+      var store = { toast: null, menu: null, historyPanel: null }
       // Currently viewed session id, maintained by the mounted HistoryHook.
       // Lets the right-click menu warn when the target IS the open session
       // (deleting it is allowed while idle, but the user should switch away
@@ -214,7 +214,9 @@ window.__ModuleLoader__.load({
         // the recall view. NOTE: this hides them from recall only; it does not
         // rewrite the session log on disk.
         var forgottenRef = React.useRef({ set: {}, sid: null })
-        var listOpenRef = React.useRef(false)
+        var panelAnchor = React.useState(null)
+        var anchor = panelAnchor[0]
+        var setAnchor = panelAnchor[1]
         var listTick = React.useState(0)
         var setListTick = listTick[1]
         function forgottenKey(sid) { return 'dsh-session-plugin:forgotten:' + sid }
@@ -295,7 +297,7 @@ window.__ModuleLoader__.load({
           confirmedRef.current = []
           pendingRef.current = []
           historyRef.current = []
-          listOpenRef.current = false
+          setAnchor(null)
           var sid = props.sessionId
           if (!sid) { cancelledRef.current = true; return function () { cancelledRef.current = true } }
           try { currentSidRef.id = sid } catch (e) {}
@@ -631,14 +633,37 @@ window.__ModuleLoader__.load({
         var btnLabel = histLen > 0
           ? ('↑ 历史' + (recallIdx !== null ? ' ' + (recallIdx + 1) + '/' + histLen : ' ' + histLen))
           : '↑ 历史'
+        var panelRef = React.useRef(null)
         var searchRef = React.useRef('')
         var searchTick = React.useState(0)
         var setSearchTick = searchTick[1]
-        function toggleList() {
-          listOpenRef.current = !listOpenRef.current
+        function toggleList(event) {
           searchRef.current = ''
-          setListTick(function (x) { return x + 1 })
+          setAnchor(anchor ? null : event.currentTarget)
         }
+        React.useEffect(function () {
+          if (!anchor) return
+          function close() { setAnchor(null) }
+          function onEscape(event) {
+            if (event.key === 'Escape' && store.historyPanel && store.historyPanel.anchor === anchor) {
+              event.stopPropagation()
+              close()
+              anchor.focus()
+            }
+          }
+          function onOutsidePointer(event) {
+            if (!anchor.contains(event.target) && (!panelRef.current || !panelRef.current.contains(event.target))) close()
+          }
+          window.addEventListener('resize', close)
+          document.addEventListener('pointerdown', onOutsidePointer, true)
+          document.addEventListener('keydown', onEscape, true)
+          return function () {
+            window.removeEventListener('resize', close)
+            document.removeEventListener('pointerdown', onOutsidePointer, true)
+            document.removeEventListener('keydown', onEscape, true)
+            if (store.historyPanel && store.historyPanel.anchor === anchor) setStore({ historyPanel: null })
+          }
+        }, [anchor, props.sessionId])
         var headerChildren = [
           React.createElement('button', {
             key: 'recall',
@@ -651,11 +676,14 @@ window.__ModuleLoader__.load({
             key: 'list',
             type: 'button',
             title: '打开历史列表（搜索 / 点击回填 / × 不再提示该条）',
-            style: Object.assign({}, BtnBase, { marginLeft: '4px', opacity: listOpenRef.current ? 1 : 0.75 }),
+            'aria-label': '历史列表',
+            'aria-expanded': Boolean(anchor),
+            style: Object.assign({}, BtnBase, { marginLeft: '4px', opacity: anchor ? 1 : 0.75 }),
             onClick: toggleList,
-          }, listOpenRef.current ? '▴' : '▾'),
+          }, anchor ? '▴' : '▾'),
         ]
-        if (listOpenRef.current) {
+        var panel = null
+        if (anchor) {
           var q = (searchRef.current || '').toLowerCase()
           var rows = []
           for (var hi = histLen - 1; hi >= 0 && rows.length < 30; hi--) {
@@ -687,18 +715,24 @@ window.__ModuleLoader__.load({
               ))
             })(hi, text)
           }
-          headerChildren.push(React.createElement('div', {
+          var bounds = anchor.getBoundingClientRect()
+          var width = Math.max(0, Math.min(300, window.innerWidth - 16))
+          var top = bounds.bottom + 4
+          panel = React.createElement('div', {
             key: 'panel',
+            ref: panelRef,
             style: {
-              position: 'absolute', top: '26px', right: 0, zIndex: 10003,
+              position: 'fixed', top: top, left: Math.max(8, Math.min(bounds.right - width, window.innerWidth - width - 8)), zIndex: 10003,
               background: 'var(--dsh-menu-bg, #1e1e2e)', color: 'var(--dsh-menu-fg, inherit)',
               border: '1px solid rgba(140,140,160,.45)', borderRadius: '8px',
-              padding: '8px', minWidth: '280px', maxWidth: '400px',
+              padding: '8px', width: width, boxSizing: 'border-box', maxHeight: 'calc(100vh - ' + (top + 8) + 'px)', overflowY: 'auto',
               boxShadow: '0 6px 16px rgba(0,0,0,.4)',
             },
           },
             React.createElement('input', {
               placeholder: '过滤历史…（只显示最近 30 条匹配）',
+              'aria-label': '过滤历史',
+              autoFocus: true,
               value: searchRef.current,
               onChange: function (e) { searchRef.current = e.target.value; setSearchTick(function (x) { return x + 1 }) },
               style: { width: '100%', boxSizing: 'border-box', fontSize: '12px', padding: '4px 8px', borderRadius: '6px', border: '1px solid rgba(140,140,160,.45)', background: 'transparent', color: 'inherit' },
@@ -706,20 +740,27 @@ window.__ModuleLoader__.load({
             React.createElement('div', { style: { maxHeight: '260px', overflowY: 'auto', marginTop: '6px' } },
               rows.length ? rows : React.createElement('div', { style: { fontSize: '12px', opacity: 0.6, padding: '6px 4px' } }, '无匹配条目')),
             React.createElement('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '6px' } }, '× 仅隐藏回填，不删除会话记录，可在 localStorage 清理后恢复。')
-          ))
+          )
         }
-        return React.createElement('span', { style: { position: 'relative', display: 'inline-flex', alignItems: 'center' } }, headerChildren)
+        React.useEffect(function () {
+          if (panel) setStore({ historyPanel: { anchor: anchor, element: panel } })
+        }, [anchor, listTick[0], searchTick[0], props.sessionId])
+        return React.createElement('span', { style: { display: 'inline-flex', alignItems: 'center' } }, headerChildren)
       }
 
       function Overlay() {
         var v = React.useState(0)
         var force = v[1]
         React.useEffect(function () {
-          return subscribe(function () { force(function (x) { return x + 1 }) })
+          function refresh() { force(function (x) { return x + 1 }) }
+          var unsubscribe = subscribe(refresh)
+          refresh()
+          return unsubscribe
         }, [])
         var t = store.toast
         var m = store.menu
         var children = []
+        if (store.historyPanel) children.push(store.historyPanel.element)
         if (t) {
           children.push(React.createElement('div', { key: 'toast', style: {
             position: 'fixed', bottom: '28px', left: '50%', transform: 'translateX(-50%)',

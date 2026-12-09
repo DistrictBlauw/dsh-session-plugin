@@ -17,6 +17,7 @@ function createHarness({ kind = 'lexical', draft = '', history = ['older', 'firs
   let dirty = false
   let tree
   let Hook
+  let Overlay
   let plugin
   let text = draft
   let caretLine = 0
@@ -39,8 +40,11 @@ function createHarness({ kind = 'lexical', draft = '', history = ['older', 'firs
   const document = {
     activeElement: surface,
     querySelector: () => surface,
-    addEventListener(type, fn) { listeners.set(type, fn) },
-    removeEventListener(type, fn) { if (listeners.get(type) === fn) listeners.delete(type) },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set())
+      listeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn) },
     getSelection: () => selection,
     createRange: () => ({
       selectNodeContents() {},
@@ -91,6 +95,8 @@ function createHarness({ kind = 'lexical', draft = '', history = ['older', 'firs
     createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat() }),
   }
   const window = {
+    innerWidth: 900,
+    addEventListener() {}, removeEventListener() {},
     __ModuleLoader__: { load: spec => { plugin = spec.factory(name => { assert.equal(name, 'react'); return React }) } },
     getSelection: () => selection,
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
@@ -104,7 +110,11 @@ function createHarness({ kind = 'lexical', draft = '', history = ['older', 'firs
     effect(fn) { cleanups.push(fn()) }, timeout() {},
     slots: {
       inject(name, fn) { fn() },
-      register(meta, component) { if (meta.id === 'input-history') Hook = component; return () => {} },
+      register(meta, component) {
+        if (meta.id === 'input-history') Hook = component
+        if (meta.id === 'input-history-overlay') Overlay = component
+        return () => {}
+      },
     },
   })
   const props = {
@@ -141,17 +151,74 @@ function createHarness({ kind = 'lexical', draft = '', history = ['older', 'firs
     async key(key, extra = {}) {
       const event = { key, prevented: false, stopped: false,
         preventDefault() { this.prevented = true }, stopPropagation() { this.stopped = true }, ...extra }
-      listeners.get('keydown')(event)
+      for (const listener of listeners.get('keydown')) listener(event)
       await settle()
       return event
     },
     async recallButton() { tree.children.find(child => child.props.key === 'recall').props.onClick(); await settle() },
+    get listButton() { return tree.children.find(child => child.props.key === 'list') },
+    get header() { return tree },
+    async pointerDown(target) {
+      for (const listener of listeners.get('pointerdown') || []) listener({ target })
+      await settle()
+    },
+    readOverlay() {
+      // Read the registered overlay's output. A separate hook index range
+      // keeps the two slot components' state independent in this test double.
+      cursor = 1000
+      const overlay = Overlay()
+      while (effects.length) effects.shift()()
+      return overlay
+    },
     dispose() {
       for (const hook of hooks) if (hook?.cleanup) hook.cleanup()
       for (const cleanup of cleanups) if (cleanup) cleanup()
     },
   }
 }
+
+test('history dropdown renders in the shell overlay and supports search and recall', async t => {
+  const h = createHarness()
+  t.after(h.dispose)
+  await h.settle()
+  let focused = false
+  const anchor = {
+    getBoundingClientRect: () => ({ right: 180, bottom: 40 }),
+    contains: target => target === anchor,
+    focus() { focused = true },
+  }
+  h.listButton.props.onClick({ currentTarget: anchor })
+  await h.settle()
+  assert.equal(h.listButton.props['aria-expanded'], true)
+  assert.equal(h.header.children.length, 2)
+  const panel = () => h.readOverlay().children.find(child => child.props.key === 'panel')
+  assert.equal(panel().props.style.position, 'fixed')
+  assert.equal(panel().props.style.left, 8)
+  assert.equal(panel().props.style.top, 44)
+  panel().children[0].props.onChange({ target: { value: 'older' } })
+  await h.settle()
+  const rows = panel().children[1].children
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].props.title, 'older')
+  rows[0].props.onClick()
+  await h.settle()
+  assert.equal(h.draft, 'older')
+  await h.key('Escape')
+  assert.equal(panel(), undefined)
+  assert.equal(h.listButton.props['aria-expanded'], false)
+  assert.equal(focused, true)
+  h.listButton.props.onClick({ currentTarget: anchor })
+  await h.settle()
+  assert.equal(panel().children[0].props.value, '')
+  await h.pointerDown(anchor)
+  assert.ok(panel())
+  await h.pointerDown({})
+  assert.equal(panel(), undefined)
+  h.listButton.props.onClick({ currentTarget: anchor })
+  await h.settle()
+  h.dispose()
+  assert.equal(panel(), undefined)
+})
 
 for (const kind of ['textarea', 'lexical']) {
   test(`${kind}: after recalling multiline history, middle-line arrows edit instead of recalling`, async t => {
